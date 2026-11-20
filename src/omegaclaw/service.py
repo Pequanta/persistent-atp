@@ -74,9 +74,11 @@ class OperationService:
         self.critic_timeout_s = critic_timeout_s
         for proof_id in self.store.proof_ids():
             self.catch_up(proof_id)
-        self.formal = None
+        self.formal = self.cycles = None
         if formal_config is not None:
             self.formal = FormalWorkflow(self, formal_config)
+            from .cycle_runtime import CycleWorkflow
+            self.cycles = CycleWorkflow(self)
 
     def catch_up(self, proof_id: str) -> None:
         if self.gate.projects:
@@ -88,7 +90,8 @@ class OperationService:
     def submit(self, raw: object) -> dict:
         request = validate_request(raw)
         if self.profile == "production" and request["operation"] not in {
-                "proof-create", "proof-status", "proof-audit", "proof-export"}:
+                "proof-create", "proof-status", "proof-audit", "proof-export",
+                *({"proof-cycle"} if self.cycles is not None else set())}:
             raise ContractError("production executor is unavailable for this action")
         if request["workspace"] != self.workspace:
             raise ContractError("workspace is not registered")
@@ -131,6 +134,8 @@ class OperationService:
         if operation == "proof-audit":
             return self._audit(proof_id)
         if operation == "proof-cycle":
+            if self.cycles is not None:
+                return self.cycles.run(operation_id, proof_id)
             return self._cycle(proof_id, operation_id)
         if operation == "proof-export":
             return self._export(proof_id, args["destination"])
@@ -389,7 +394,8 @@ class OperationService:
             "literal_target": claim.fields["claim_text"] if claim else None,
             "target_media_type": "application/json" if claim and project and project.fields["target_artifact"] != claim.fields["literal_target_hash"] else "text/plain; charset=utf-8",
             "artifact_pointers": list(dict.fromkeys([project.fields["target_artifact"], claim.fields["literal_target_hash"]])) if claim and project else [],
-            "summary": f"claim remains {status}; independent Lean replay not recorded"}
+            "summary": ("Target is lean-verified through independently replayed, committed evidence."
+                if status == "lean-verified" else f"claim remains {status}; independent Lean replay not recorded")}
 
     def _cycle(self, proof_id: str, operation_id: str, *, category: str | None = None,
                record_progress: bool = True) -> dict:
@@ -559,7 +565,7 @@ class OperationService:
             "audit_status": "ok" if not missing else "failed"}
 
     def _artifact_pointers(self, proof_id: str) -> list[str]:
-        return sorted(referenced_artifacts(self.store.read_events(proof_id)))
+        return sorted(referenced_artifacts(self.store.read_events(proof_id), read=self.artifacts.get))
 
     def _export(self, proof_id: str, destination: str) -> dict:
         if destination != "default":
