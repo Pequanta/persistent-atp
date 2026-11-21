@@ -12,10 +12,11 @@ import threading
 from pathlib import Path
 
 from commit_gate.gate import CommitGate
+from commit_gate.canon import canonical_json, content_hash
 from commit_gate.ops import AddEdge, UpsertNode
 from commit_gate.proposal import Proposal
 from commit_gate.state import MemoryView
-from commit_gate.store import JournalStore
+from commit_gate.store import JournalStore, LeaseCandidate
 from mathproof.scheduler import GlobalScheduler
 from mathproof.schemas import validate as validate_schema
 from alignment.models import AlignmentCriteria, AlignmentReviewRequest, AlignmentReviewResult
@@ -29,6 +30,7 @@ from .jobs import JobLedger
 from .export import check_export, referenced_artifacts
 from .context import compile_packet, verify_packet
 from .specification import SPEC_FIELDS, parse_json, validate_spec
+from .candidates import formalization_spec
 
 _ID = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,63}$")
 ACTOR = "omega-coordinator"
@@ -53,6 +55,7 @@ class OperationService:
             intake_config.llm()  # Fail at startup if the selected credentials are absent.
         self.profile = profile
         self.lock = threading.RLock()
+        self._executing = {}
         self.receiver_mode = {"reference": "reference-scripted", "persistence": "persistence-scripted",
                               "production": "persistent-storage"}[profile]
         self._owns_artifacts = artifacts is None
@@ -82,14 +85,16 @@ class OperationService:
         self.critic_timeout_s = critic_timeout_s
         for proof_id in self.store.proof_ids():
             self.catch_up(proof_id)
-        self.formal = self.cycles = self.intake = None
+        self.formal = self.cycles = self.intake = self.research = None
         if formal_config is not None:
             self.formal = FormalWorkflow(self, formal_config)
             from .cycle_runtime import CycleWorkflow
             self.cycles = CycleWorkflow(self)
         if intake_config is not None:
             from .intake_runtime import IntakeWorkflow
+            from .research_runtime import ResearchWorkflow
             self.intake = IntakeWorkflow(self, intake_config)
+            self.research = ResearchWorkflow(self, intake_config)
 
     def catch_up(self, proof_id: str) -> None:
         if self.gate.projects:
@@ -102,25 +107,57 @@ class OperationService:
         request = validate_request(raw)
         if self.profile == "production" and request["operation"] not in {
                 "proof-create", "proof-status", "proof-audit", "proof-export",
-                *({"proof-cycle"} if self.cycles is not None else set())}:
+                *({"proof-cycle"} if self.cycles is not None else set()),
+                *({"lemma-bridge"} if self.research is not None else set()),
+                *({"hypothesis-formalize", "hypothesis-revise"} if self.intake is not None else set())}:
             raise ContractError("production executor is unavailable for this action")
         if request["workspace"] != self.workspace:
             raise ContractError("workspace is not registered")
-        if request["operation"] == "proof-cycle":
-            active = self.jobs.active_cycle(request["arguments"]["proof"], self.workspace,
-                excluding_request_id=request["request_id"])
-            if active:
-                return active
-        record, created = self.jobs.submit(request)
-        if not created and record["phase"] in ("finished", "failed"):
-            return record
-        operation_id = record["operation_id"]
+        with self.lock:
+            if request["operation"] == "proof-cycle":
+                active = self.jobs.active_cycle(request["arguments"]["proof"], self.workspace,
+                    excluding_request_id=request["request_id"])
+                if active:
+                    return active
+            record, created = self.jobs.submit(request)
+            if not created and record["phase"] in ("finished", "failed"):
+                return record
+            operation_id = record["operation_id"]
+            # Wait only on another execution of this operation, never while
+            # holding the shared journal/projection lock. Count waiters so the
+            # entry can be removed safely when the last caller leaves.
+            execution = self._executing.setdefault(operation_id, [threading.Lock(), 0])
+            execution[1] += 1
         try:
-            result = self._execute(request, operation_id)
+            with execution[0]:
+                with self.lock:
+                    latest = self.jobs.get(operation_id, self.workspace)
+                    if latest["phase"] in ("finished", "failed"):
+                        return latest
+                return self._run_admitted(request, operation_id)
+        finally:
+            with self.lock:
+                execution[1] -= 1
+                if execution[1] == 0:
+                    del self._executing[operation_id]
+
+    def _run_admitted(self, request, operation_id):
+        # These workflows own short locks around their durable stages. Their
+        # provider calls must run without an enclosing service lock.
+        staged_workflow = (request["operation"] in {"hypothesis-formalize", "hypothesis-revise"}
+            or request["operation"] == "lemma-bridge" and self.research is not None
+            or request["operation"] == "proof-cycle" and self.cycles is not None)
+        try:
+            if staged_workflow:
+                result = self._execute(request, operation_id)
+            else:
+                with self.lock:
+                    result = self._execute(request, operation_id)
             response = {"operation_id": operation_id, "phase": "finished", "transport_status": "ok", **result}
         except (ContractError, ValueError, KeyError) as exc:
             response = {"operation_id": operation_id, "phase": "failed", "transport_status": "error", "error_code": type(exc).__name__, "summary": str(exc)[:500]}
-        self.jobs.update(operation_id, response)
+        with self.lock:
+            self.jobs.update(operation_id, response)
         return response
 
     def close(self):
@@ -137,9 +174,10 @@ class OperationService:
         proof_id = args["proof"]
         if not _ID.fullmatch(proof_id):
             raise ContractError("invalid proof id")
-        if self.store.head(proof_id)[0] == 0:
-            raise ContractError("unknown proof")
-        self.catch_up(proof_id)
+        with self.lock:
+            if self.store.head(proof_id)[0] == 0:
+                raise ContractError("unknown proof")
+            self.catch_up(proof_id)
         if operation == "proof-status":
             return self._status(proof_id)
         if operation == "proof-audit":
@@ -170,6 +208,13 @@ class OperationService:
             return self._align(proof_id, args["claim"], args["lean_source"], operation_id)
         if operation == "lemma-bridge":
             return self._bridge(proof_id, args["obstruction"], operation_id)
+        if operation == "hypothesis-formalize":
+            return self._formalize_hypothesis(proof_id, args["hypothesis"], operation_id,
+                expected_revision=args["expected_revision"])
+        if operation == "hypothesis-revise":
+            return self._formalize_hypothesis(proof_id, args["hypothesis"], operation_id,
+                expected_revision=args["expected_revision"], spec_artifact=args["spec_artifact"],
+                previous_claim_id=args["previous_claim"] or None)
         raise ContractError("unknown operation")
 
     @staticmethod
@@ -266,6 +311,8 @@ class OperationService:
             self.store.release_lease(proof_id, lease_id, fencing_token=row.fencing_token)
 
     def _bridge(self, proof_id: str, obstruction_id: str, operation_id: str) -> dict:
+        if self.research is not None:
+            return self.research.run(proof_id, obstruction_id, operation_id)
         obstruction = self.view.node(obstruction_id)
         if obstruction is None or obstruction.label != "Obstruction" or not obstruction_id.startswith(proof_id + "/"):
             raise ContractError("unknown obstruction")
@@ -338,6 +385,166 @@ class OperationService:
                 "packet_ref": packet_ref, "result_ref": result_ref}
         finally:
             self.store.release_lease(proof_id, row.lease_id, fencing_token=row.fencing_token)
+
+    def _formalize_hypothesis(self, proof_id: str, hypothesis_id: str, operation_id: str,
+                              *, expected_revision: str, spec_artifact=None, previous_claim_id=None) -> dict:
+        """Explicitly admit one speculative candidate, then reuse guarded intake."""
+        if self.intake is None:
+            raise ContractError("hypothesis formalization requires configured formalization and review workers")
+        if not expected_revision.isascii() or not expected_revision.isdecimal():
+            raise ContractError("expected_revision must be a nonnegative decimal revision")
+        expected = int(expected_revision)
+        if not hypothesis_id.startswith(proof_id + "/"):
+            raise ContractError("hypothesis is outside the requested proof")
+
+        with self.lock:
+            self.catch_up(proof_id)
+            hypothesis = self.view.node(hypothesis_id)
+            if hypothesis is None or hypothesis.label != "SpeculativeHypothesis":
+                raise ContractError("unknown speculative hypothesis")
+            errors = validate_schema("speculative-hypothesis", dict(hypothesis.fields))
+            if errors:
+                raise ContractError("hypothesis does not satisfy its typed schema")
+
+            source_claims = [node_id for node_id in hypothesis.fields["source_ids"]
+                if (node := self.view.node(node_id)) is not None and node.label == "Claim"]
+            obstructions = [node_id for node_id in hypothesis.fields["source_ids"]
+                if (node := self.view.node(node_id)) is not None and node.label == "Obstruction"]
+            if len(source_claims) != 1 or len(obstructions) != 1:
+                raise ContractError("hypothesis must name exactly one source theorem and obstruction")
+            parent_claim_id, obstruction_id = source_claims[0], obstructions[0]
+            parent_claim = self.view.node(parent_claim_id)
+            obstruction = self.view.node(obstruction_id)
+            if (parent_claim is None or parent_claim.fields.get("status") in
+                    {"refuted", "retracted", "stale", "tainted", "lean-verified"}):
+                raise ContractError("source theorem is inactive or already verified")
+            if (obstruction is None or obstruction.fields.get("formal_run_id") is None
+                    or not any(edge.dst_id == obstruction_id
+                        for edge in self.view.edges_from(obstruction.fields["formal_run_id"], "RAISED_OBSTRUCTION"))):
+                raise ContractError("hypothesis obstruction provenance is no longer committed")
+
+            input_digest = content_hash({"hypothesis_id": hypothesis_id, "hypothesis": dict(hypothesis.fields),
+                "parent_claim_id": parent_claim_id, "parent_claim": dict(parent_claim.fields),
+                "obstruction_id": obstruction_id, "obstruction": dict(obstruction.fields)})
+            lemma_spec = None
+            if spec_artifact is not None:
+                try:
+                    lemma_spec = validate_spec(parse_json(self.artifacts.get(spec_artifact).decode('utf-8')))
+                except (ValueError, KeyError) as exc:
+                    raise ContractError('revised candidate requires an available complete theorem specification') from exc
+                if lemma_spec['targets'] != [lemma_spec['theorem']]:
+                    raise ContractError('revised candidate must specify exactly one literal target')
+                input_digest = content_hash({'source': input_digest, 'spec_artifact': spec_artifact,
+                    'previous_claim_id': previous_claim_id})
+
+            promotions = self.view.edges_from(hypothesis_id, "PROMOTED_TO")
+            promoted = [self.view.node(edge.dst_id) for edge in promotions]
+            for claim in promoted:
+                if (claim is None or claim.label != "Claim"
+                        or claim.fields.get("source_hypothesis_id") != hypothesis_id
+                        or claim.fields.get("parent_claim_id") != parent_claim_id):
+                    raise ContractError("existing hypothesis promotion differs from its source")
+            matches = [claim for claim in promoted if claim.fields.get('hypothesis_input_digest') == input_digest]
+            if not matches and any(claim.fields.get('hypothesis_operation_id') == operation_id for claim in promoted):
+                raise ContractError('hypothesis admission inputs changed; reconcile the original operation')
+            if len(matches) > 1:
+                raise ContractError('hypothesis has conflicting promotion links')
+            if matches:
+                claim = matches[0]
+                claim_id = claim.node_id
+                if (claim.fields.get("hypothesis_operation_id") != operation_id
+                        or claim.fields.get("hypothesis_admission_revision") != expected):
+                    raise ContractError("hypothesis admission belongs to another operation or requires legacy reconciliation")
+                if claim.fields.get("hypothesis_input_digest") != input_digest:
+                    raise ContractError("hypothesis admission inputs changed; reconcile the original operation")
+                admission = self.intake.validate_hypothesis_history(operation_id, proof_id, claim)
+                self.store.release_lease(proof_id, admission['lease_id'], fencing_token=admission['fencing_token'])
+            else:
+                if self.store.head(proof_id)[0] != expected:
+                    raise ContractError("proof changed before hypothesis admission; review the current candidate")
+                if promoted:
+                    previous = next((claim for claim in promoted if claim.node_id == previous_claim_id), None)
+                    if (spec_artifact is None or previous is None
+                            or previous.fields.get('status') != 'provisional'):
+                        raise ContractError('revision must identify a previous provisional claim from this hypothesis')
+                    if any(claim.fields.get('previous_claim_id') == previous_claim_id for claim in promoted):
+                        raise ContractError('previous claim already has a revision; review the latest attempt')
+                    prior = self.jobs.get(previous.fields.get('hypothesis_operation_id'), self.workspace)
+                    if prior is None or prior['phase'] not in {'finished', 'failed'}:
+                        raise ContractError('previous formalization is still active or requires legacy reconciliation')
+                    if prior['phase'] == 'finished' and prior.get('formalization_ready') is not False:
+                        raise ContractError('previous formalization is already ready; correction requires a refused or failed attempt')
+                elif previous_claim_id is not None:
+                    raise ContractError('previous claim does not belong to this hypothesis')
+                if lemma_spec is None:
+                    kind = hypothesis.fields.get('candidate_kind')
+                    code = ('RESEARCH_MOVE_NOT_A_CLAIM' if kind == 'research-move'
+                            else 'CANDIDATE_SPECIFICATION_REQUIRED')
+                    reason = 'Select a mathematical claim with a complete specification, or explicitly use hypothesis-revise.'
+                    if kind == 'mathematical-claim':
+                        try:
+                            lemma_spec = formalization_spec(dict(hypothesis.fields))
+                        except ContractError as exc:
+                            reason = str(exc)
+                    if lemma_spec is None:
+                        return {**self._status(proof_id), 'hypothesis_id': hypothesis_id,
+                            'formalization_ready': False, 'formalization_disposition': 'needs-clarification',
+                            'error_code': code, 'clarification_reasons': [reason],
+                            'component_mode': 'hypothesis-formalization'}
+                statement = lemma_spec['theorem']
+                statement_ref = self.artifacts.put(statement.encode("utf-8"))
+                spec_ref = self.artifacts.put(canonical_json(lemma_spec))
+                claim_serial = int(content_hash(["hypothesis-claim", hypothesis_id] if spec_artifact is None
+                    else ['hypothesis-revision', hypothesis_id, spec_artifact, previous_claim_id])[7:], 16)
+                claim_id = f"{proof_id}/c-{claim_serial}"
+                fields = {
+                    "status": "provisional",
+                    "claim_text": statement,
+                    "literal_target_hash": statement_ref,
+                    "theorem_spec_artifact": spec_ref,
+                    "assumptions": lemma_spec["assumptions"],
+                    "source_hypothesis_id": hypothesis_id,
+                    "parent_claim_id": parent_claim_id,
+                    "obstruction_id": obstruction_id,
+                    "research_context_artifact": hypothesis.fields["packet_artifact"],
+                    "research_result_artifact": hypothesis.fields["result_artifact"],
+                    "hypothesis_operation_id": operation_id,
+                    "hypothesis_admission_revision": expected,
+                    "hypothesis_input_digest": input_digest,
+                }
+                if spec_artifact is not None:
+                    fields.update(revision_spec_artifact=spec_artifact, previous_claim_id=previous_claim_id)
+                lease = self.store.claim_next(proof_id,
+                    [LeaseCandidate(hypothesis_id, {}, tuple(i for i in
+                        (parent_claim_id, obstruction_id, previous_claim_id) if i))],
+                    actor=ACTOR, worker_class="coordinator", base_revision=expected, ttl_seconds=120)
+                if lease is None:
+                    raise ContractError("hypothesis is already leased by another operation")
+                try:
+                    result = self.gate.commit(Proposal(proof_id, lease.actor, lease.worker_class,
+                        ops=(UpsertNode("Claim", claim_id, fields),
+                             AddEdge("PROMOTED_TO", hypothesis_id, claim_id,
+                                f"{proof_id}/promote-{content_hash([hypothesis_id, claim_id])[7:]}")),
+                        base_revision=lease.base_revision, lease_id=lease.lease_id,
+                        fencing_token=lease.fencing_token, selected_move_id=hypothesis_id))
+                    if not result.accepted:
+                        raise ContractError("gate rejected hypothesis admission: " +
+                            ", ".join(item.reason.value for item in result.rejections))
+                    self.catch_up(proof_id)
+                finally:
+                    self.store.release_lease(proof_id, lease.lease_id, fencing_token=lease.fencing_token)
+
+        intake = self.intake.run(operation_id, proof_id, claim_id=claim_id)
+        with self.lock:
+            return {**self._status(proof_id), "claim_id": claim_id,
+                "parent_claim_id": parent_claim_id, "hypothesis_id": hypothesis_id,
+                "formalization_ready": intake.get("ready", False),
+                "declaration_id": intake.get("declaration_id"), "alignment_id": intake.get("alignment_id"),
+                "report_artifact": intake.get("report_artifact"),
+                "formalization_disposition": intake.get('formalization_disposition',
+                    'ready' if intake.get('ready') else 'waiting-on-review'),
+                "clarification_reasons": intake.get('clarification_reasons', []),
+                "error_code": intake.get("error_code"), "component_mode": "hypothesis-formalization"}
 
     def _create(self, raw_spec: str, operation_id: str) -> dict:
         try:
