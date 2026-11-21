@@ -13,14 +13,14 @@ from urllib.parse import urlsplit
 from persistent_atp_client import (
     AsyncClient, ArtifactRef, Budget, FormalResume, FormalSearch, LemmaBridge,
     Preconditions, ProofAudit, ProofCreate, ProofCycle, ProofExport, StatementAlign,
-    SyncClient,
+    SyncClient, HypothesisFormalize, HypothesisRevise,
 )
 from persistent_atp_client.models import OperationRef, TERMINAL_LIFECYCLES
 from persistent_atp_client.adapters.http import HTTPReceiverAdapter
 from persistent_atp_client.codecs import fingerprint, request_from_dict, to_dict
 from persistent_atp_client.errors import (
     AdmissionRejected, ClientError, CursorExpired, ReceiverProtocolError,
-    UnsupportedCapability,
+    UnsupportedCapability, StalePrecondition,
 )
 
 from ..specification import parse_json, validate_spec
@@ -31,6 +31,8 @@ SKILLS = {
     "proof-audit": ("proof",), "proof-export": ("proof", "destination"),
     "formal-search": ("proof", "claim", "budget"), "formal-resume": ("proof", "run", "budget"),
     "statement-align": ("proof", "claim", "lean_source"), "lemma-bridge": ("proof", "obstruction"),
+    "hypothesis-formalize": ("proof", "hypothesis", "expected_revision"),
+    "hypothesis-revise": ("proof", "hypothesis", "spec", "previous_claim", "expected_revision"),
 }
 
 
@@ -80,7 +82,7 @@ class OmegaAdapter:
         if not all(isinstance(value, str) for value in arguments.values()):
             raise ValueError("tool arguments must be strings")
         parsed = dict(arguments)
-        if kind == "proof-create":
+        if kind in {"proof-create", "hypothesis-revise"}:
             parsed["spec"] = validate_spec(parse_json(arguments["spec"]))
         if "budget" in arguments:
             value = parse_json(arguments["budget"])
@@ -89,6 +91,17 @@ class OmegaAdapter:
             parsed["budget"] = to_dict(Budget(**value))
         if kind == "statement-align":
             ArtifactRef(arguments["lean_source"])
+        if kind in {"hypothesis-formalize", "hypothesis-revise"}:
+            HypothesisFormalize(arguments['proof'], arguments['hypothesis'])
+            if not arguments['hypothesis'].startswith(arguments['proof'] + '/'):
+                raise ValueError('hypothesis is outside the requested proof')
+            revision = arguments['expected_revision']
+            if not revision.isascii() or not revision.isdecimal():
+                raise ValueError('expected_revision must be a nonnegative decimal revision')
+            parsed['expected_revision'] = str(int(revision))
+            if kind == 'hypothesis-revise' and arguments['previous_claim']:
+                if not arguments['previous_claim'].startswith(arguments['proof'] + '/'):
+                    raise ValueError('previous claim is outside the requested proof')
         # SDK-generated DTO identifiers also constrain proof/destination inputs.
         if "proof" in arguments:
             ProofCycle(arguments["proof"])
@@ -237,6 +250,23 @@ class OmegaAdapter:
         digest = self.client.status(workspace_id=self.workspace, proof_id=args["proof"])
         pre = Preconditions(expected_revision=digest.revision, expected_theorem_hash=digest.target_artifact.hash)
         proof = args["proof"]
+        if kind in {'hypothesis-formalize', 'hypothesis-revise'}:
+            expected = int(args['expected_revision'])
+            if digest.revision != expected:
+                raise StalePrecondition('selected hypothesis revision changed; review before starting a new intent')
+            caps = self.client.capabilities(contract_version='2.2')
+            if kind not in caps.actions:
+                raise UnsupportedCapability('hypothesis formalization is unavailable')
+            self._check_identity(proof, args['hypothesis'], 'SpeculativeHypothesis')
+            action = HypothesisFormalize(proof, args['hypothesis'])
+            if kind == 'hypothesis-revise':
+                if args['previous_claim']:
+                    self._check_identity(proof, args['previous_claim'], 'Claim')
+                ref = self.client.put_artifact(self._spec_bytes(row), workspace_id=self.workspace,
+                    media_type='application/json')
+                action = HypothesisRevise(proof, args['hypothesis'], ref, args['previous_claim'] or None)
+            return action, Preconditions(
+                expected_revision=expected, expected_theorem_hash=digest.target_artifact.hash)
         if kind in {"formal-search", "formal-resume"}:
             if self.caps.backend_mode != "real":
                 raise UnsupportedCapability("FORMAL_BACKEND_UNAVAILABLE")
@@ -306,7 +336,7 @@ class OmegaAdapter:
             row = self.state.intent(identity)
             code = self._error_code(exc)
             retryable = code in {"SUBMISSION_UNCERTAIN", "TRANSIENT_UNAVAILABLE", "RATE_LIMITED"}
-            repair = code == "HASH_MISMATCH" and row["kind"] == "proof-create"
+            repair = code == "HASH_MISMATCH" and row["kind"] in {"proof-create", "hypothesis-revise"}
             report = self.error(exc, identity, row.get("ref"))
             if code == "STALE_PRECONDITION" and (row.get("arguments") or {}).get("proof"):
                 try:
