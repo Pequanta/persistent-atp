@@ -121,7 +121,7 @@ def run_critic_cycle(
 ) -> CriticCycleResult | None:
     """Review one eligible claim, or return None when no critic work is free."""
     lease = scheduler.lease_next(
-        proof_id, WorkerClass.CRITIC.value, actor=actor, category="critic-task"
+        proof_id, WorkerClass.CRITIC.value, actor=actor, categories=frozenset({"critic-task"})
     )
     if lease is None:
         return None
