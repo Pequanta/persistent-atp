@@ -113,9 +113,11 @@ def test_audit_environment_does_not_inherit_ambient_library_paths_or_secrets(pin
 
 def test_legacy_formal_configuration_hash_is_preserved():
     config=FormalProviderConfig('http://fixture')
-    original={key:value for key,value in config.__dict__.items() if key!='reuse_environment'}
-    assert config.checkpoint_values()==original
-    assert replace(config,reuse_environment='/profile.json').checkpoint_values()!=original
+    # Recorded before installation pins existed, for this exact legacy configuration.
+    original = 'sha256:f18aea1c13472327dca6933acca1935054493c30593bb1e81eab91d592f26e86'
+    assert content_hash(config.checkpoint_values()) == original
+    assert content_hash(replace(config, formal_binding_path='/installation/formal-binding.json').checkpoint_values()) == original
+    assert content_hash(replace(config, reuse_environment='/profile.json').checkpoint_values()) != original
 
 
 def test_mathlib_reuse_without_a_profile_stops_before_provider_or_model_io(tmp_path,monkeypatch):

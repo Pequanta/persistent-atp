@@ -498,3 +498,13 @@ def test_offline_restore_accepts_an_unsettled_admission_binding():
     with patch.object(restarted, '_transport', side_effect=AssertionError('provider must remain offline')):
         assert restarted.restore(atp.binding(request['run_id']), refresh=False)['disposition'] == 'searching'
         assert restarted.request_for(request['run_id']) == request
+
+
+def test_changed_model_after_selection_fails_before_search_dispatch():
+    client, request, _, _, _, call, _ = setup_adapter()
+    client.expected_resolution = {'model': {'tactic_model_artifact': 'sha256:' + 'f' * 64}}
+    with patch.object(client, '_call', side_effect=call) as send:
+        with pytest.raises(MathsAIAPIError, match='deployment changed') as error:
+            client.formal_search_start(request)
+    assert error.value.code == 'FORMAL_DEPLOYMENT_DRIFT'
+    send.assert_called_once_with('GET', '/formal-capabilities')

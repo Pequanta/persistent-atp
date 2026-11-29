@@ -17,7 +17,7 @@ from urllib.parse import quote, urlsplit
 
 from commit_gate.canon import canonical_json, content_hash
 from mathproof.formal_atp import FormalATPAdapter
-from mathproof.formal_v2 import ArtifactRepository, CONTRACT_DIR, _json, address, validate, without_nulls
+from mathproof.formal_v2 import ArtifactRepository, CONTRACT_DIR, _json, address, deployment_resolution, validate, without_nulls
 from mathproof.schemas import validate as validate_canonical
 from mathproof.soundness import validate_formal_search_result
 from mathproof._bounded_http import request as bounded_request
@@ -59,6 +59,7 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             raise ValueError("timeout must be positive")
         self.base_url = base_url.rstrip("/")
         self.token, self.timeout, self.artifacts = token, timeout, artifacts
+        self.expected_resolution = None
         self.observation_deadline = None
         self.replay_budget = dict(replay_budget or {"max_steps": 100, "wall_clock_ms": 30000})
         self._requests: dict[str, dict] = {}
@@ -206,7 +207,14 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             raise MathsAIAPIError("deployment does not support the selected profile")
         if backend["name"] == "accepted-gnn" and request["input"].get("universe_levels"):
             raise MathsAIAPIError("accepted-gnn does not support universe-polymorphic goals")
+        if self.expected_resolution is not None:
+            self._check_resolution(deployment_resolution(deployment_id, backend["profile"], deployment))
         return request, deployment
+
+    def _check_resolution(self, resolved):
+        if self.expected_resolution is not None and any(
+                resolved.get(key) != value for key, value in self.expected_resolution.items()):
+            raise MathsAIAPIError("formal deployment changed after selection", code="FORMAL_DEPLOYMENT_DRIFT")
 
     def _check_snapshot(self, snapshot, request, *, admission=False, deployment=None):
         _check("formal-admission" if admission else "formal-run", snapshot)
@@ -218,6 +226,7 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             if snapshot.get(key) != expected:
                 raise MathsAIAPIError(f"run {key} mismatch")
         resolved = snapshot["resolved"]
+        self._check_resolution(resolved)
         for assertion in (request.get("model_bundle"), request.get("corpus_manifest")):
             if assertion and any(value is not None and resolved["model"].get(key) != value for key, value in assertion.items()):
                 raise MathsAIAPIError("provider changed asserted model or corpus")

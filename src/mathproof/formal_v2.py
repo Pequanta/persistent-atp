@@ -3,6 +3,7 @@
 from functools import lru_cache
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Protocol
 
@@ -19,6 +20,19 @@ class ArtifactRepository(Protocol):
     def put(self, content: bytes) -> str: ...
     def get(self, artifact_hash: str) -> bytes: ...
     def exists(self, artifact_hash: str) -> bool: ...
+
+
+def deployment_resolution(deployment_id, profile, deployment):
+    """Advertised identities which a formal-v2 admission must retain."""
+    profile_hash = deployment.get('profile_config_hashes', {}).get(profile)
+    for digest in (deployment.get('environment_hash'), profile_hash):
+        if not isinstance(digest, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+            raise ValueError('formal deployment requires pinned environment and profile hashes')
+    if not isinstance(deployment.get('model'), dict):
+        raise ValueError('formal deployment lacks its model descriptor')
+    return {'deployment_id': deployment_id, 'profile': profile, 'backend': deployment['backend'],
+        'environment_id': deployment['environment_id'], 'environment_hash': deployment['environment_hash'],
+        'profile_config_hash': profile_hash, 'model': deployment['model']}
 
 
 def address(raw: bytes) -> str:

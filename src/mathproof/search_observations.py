@@ -3,11 +3,36 @@ from collections import Counter
 from copy import deepcopy
 import hashlib
 import json
+import math
 
 from commit_gate.canon import content_hash
 from .formal_v2 import without_nulls
 
 FORMAT = 'persistent-atp-native-observations-v1'
+
+
+def _mcts_observations(summary, identity, result, budget):
+    """MCTS record_view contains aggregate telemetry and may omit individual metrics."""
+    if not isinstance(summary.get('outcome'), str) or 'report' in summary:
+        raise ValueError('expected an MCTS search summary')
+    outcome = {'disposition': result['disposition'], 'termination': result['termination'],
+        'budget': deepcopy(budget), 'provider_outcome': summary['outcome'],
+        'end_reason': summary.get('end_reason'), 'witness_present': bool(result.get('certificate'))}
+    for key in ('nodes', 'edges'):
+        if key in summary:
+            if type(summary[key]) is not int or summary[key] < 0:
+                raise ValueError(f'invalid MCTS {key} count')
+            outcome['native_' + key] = summary[key]
+    for key in ('search', 'timing'):
+        if key in summary:
+            counters = summary[key]
+            if not isinstance(counters, dict) or any(type(value) not in (int, float)
+                    or value < 0 or (type(value) is float and not math.isfinite(value))
+                    for value in counters.values()):
+                raise ValueError(f'invalid MCTS {key} counters')
+            outcome[key] = counters
+    return {**identity, 'backend': 'mcts-actor-critic', 'outcome': outcome, 'examples': [],
+        'coverage': {'included': 0, 'total': None, 'reason': 'individual-tactic-outcomes-unavailable'}}
 
 
 def read_native_search(view, artifacts, run_id, *, max_examples=6):
@@ -47,11 +72,25 @@ def read_native_search(view, artifacts, run_id, *, max_examples=6):
     if not matches: return unavailable
     if len(matches) != 1: raise ValueError('ambiguous native search summary')
     summary_ref = matches[0]['sha256']; summary = read(summary_ref)
-    report = summary['report']
+    resolved = snapshot['resolved']
+    profile, backend = resolved['profile'], resolved.get('backend')
+    for key, value in [('name', backend), ('profile', profile)]:
+        for owner in (request.get('backend') or {}, result.get('backend') or {}):
+            if key in owner and owner[key] != value:
+                raise ValueError('native summary backend or profile binding differs')
+    identity = {'format': FORMAT, 'available': True, 'run_id': run_id, 'attempt': snapshot['attempts'],
+        'declaration_id': request['formal_declaration_id'], 'binding_artifact': binding_ref,
+        'result_artifact': run.fields['provider_result_artifact'], 'summary_artifact': summary_ref,
+        'input_artifact_hash': result['input_artifact_hash'], 'source_artifact_hash': result['source_artifact_hash'],
+        'environment_hash': request['environment_hash'], 'profile': profile}
+    if not isinstance(summary, dict) or not isinstance(summary.get('report', {}), dict):
+        raise ValueError('expected an object for the native search summary and report')
+    report = summary.get('report', {})
     for owner in (summary, report):
         for field, value in [('run_id',run_id), ('attempt',snapshot['attempts']), ('attempts',snapshot['attempts'])]:
             if field in owner and owner[field] != value: raise ValueError('native summary redundant identity differs')
-    profile = snapshot['resolved']['profile']
+    if backend == 'mcts-actor-critic':
+        return _mcts_observations(summary, identity, result, snapshot['budget'])
     if report.get('action_profile', profile) != profile: raise ValueError('native summary executed profile differs')
     trials, nodes = report.get('trials'), report.get('nodes')
     if not isinstance(trials, list) or not isinstance(nodes, list):
@@ -83,11 +122,7 @@ def read_native_search(view, artifacts, run_id, *, max_examples=6):
                 'type': str(v.get('type',{}).get('pp',''))[:1024]} for v in locals[:8]],
             'locals_omitted': max(0,len(locals)-8), 'open_goals': trial.get('pending_goals')})
     commands = Counter(tuple(str(c.get('code')) for c in e.get('candidates',[])) for e in report.get('expansions',[]))
-    return {'format': FORMAT, 'available': True, 'run_id': run_id, 'attempt': snapshot['attempts'],
-        'declaration_id': request['formal_declaration_id'], 'binding_artifact': binding_ref,
-        'result_artifact': run.fields['provider_result_artifact'], 'summary_artifact': summary_ref,
-        'input_artifact_hash': result['input_artifact_hash'], 'source_artifact_hash': result['source_artifact_hash'],
-        'environment_hash': request['environment_hash'], 'profile': profile,
+    return {**identity,
         'legacy_profile': summary.get('profile') if summary.get('profile') != profile else None,
         'outcome': {'disposition': result['disposition'], 'termination': result['termination'],
             'budget': deepcopy(snapshot['budget']), 'trials': len(trials),

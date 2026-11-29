@@ -127,8 +127,8 @@ def test_cancellation_during_usage_audit_does_not_promote_parent(reusable_case, 
     backend.use_bridge = True
     cancelled = []
     audit = case.service.formal._audit_lemma_reuse
-    def cancel_after_audit(*args):
-        audit(*args)
+    def cancel_after_audit(*args, **kwargs):
+        audit(*args, **kwargs)
         cancelled.append(True)
     monkeypatch.setattr(case.service.formal,'_audit_lemma_reuse',cancel_after_audit)
     result = case.service.cycles.run(operation,case.proof,cancelled=lambda:bool(cancelled))
@@ -141,8 +141,8 @@ def test_dependency_change_during_usage_audit_blocks_parent_promotion(reusable_c
     case,backend,operation = reusable_case
     backend.use_bridge = True
     audit = case.service.formal._audit_lemma_reuse
-    def change_after_audit(*args):
-        audit(*args)
+    def change_after_audit(*args, **kwargs):
+        audit(*args, **kwargs)
         binding = case.service.jobs.intake_state(operation)['verified_lemma']
         case.commit([SetField('Claim',binding['claim_id'],'state_novelty',0.1)])
     monkeypatch.setattr(case.service.formal,'_audit_lemma_reuse',change_after_audit)

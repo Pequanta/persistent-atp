@@ -81,6 +81,10 @@ def initialize_binding(directory, configuration, *, deployment=None):
         candidate = build_profile(**configuration)
         if deployment is not None:
             validate_profile(candidate, deployment=deployment)
+            # Check existing pins before publishing either native or search-only files.
+            pinned = directory / 'formal-binding.json'
+            if pinned.exists() and pinned.read_bytes() != canonical_json(formal_binding(deployment)):
+                raise ValueError('selected provider differs from the existing installation')
         path = directory / 'reuse-environment.json'
         if path.exists():
             existing = load_profile(str(path.resolve()))
@@ -94,3 +98,21 @@ def initialize_binding(directory, configuration, *, deployment=None):
             for file in directory.iterdir():
                 os.chown(file, 10001, 10001)
         return receipt
+
+
+def formal_binding(selected):
+    from mathproof.formal_v2 import deployment_resolution
+    return {'format': 'persistent-atp-formal-binding-v1', **deployment_resolution(*selected)}
+
+
+def pin_formal_binding(directory, selected):
+    from commit_gate.canon import canonical_json
+    receipt = formal_binding(selected)
+    with installation_lock(directory) as installation:
+        legacy = installation / 'reuse-environment.json'
+        if legacy.exists():
+            previous = json.loads(legacy.read_bytes())
+            if any(previous[key] != receipt[key] for key in ('deployment_id', 'environment_id', 'environment_hash')):
+                raise ValueError('selected provider differs from the existing installation')
+        publish_once(installation / 'formal-binding.json', canonical_json(receipt), mode=0o644)
+    return receipt
