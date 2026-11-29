@@ -31,7 +31,8 @@ def source_identity(root):
         'packages/persistent-atp-client', 'patches/mathematics-ai-atp',
         'examples/formal_v2', 'fixtures/proof_probe', 'fixtures/formal_v2', 'scripts', '.github/workflows')
     names = ('README.md', 'pyproject.toml', 'uv.lock', '.dockerignore', 'compose.yaml',
-        'compose.full.yaml', 'scripts/build-native-runtime.py', 'scripts/required-tests.py')
+        'compose.full.yaml', 'compose.mcts.yaml', 'fixtures/native-mcts-exhausted-summary.json',
+        'fixtures/native-parent-observations.json', 'scripts/build-native-runtime.py', 'scripts/required-tests.py')
     candidates = [root / name for name in names]
     candidates.extend(path for name in directories for path in (root / name).rglob('*'))
     files = {}
