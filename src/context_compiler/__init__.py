@@ -1,5 +1,6 @@
 """Shared contracts and finalization for context compilation."""
 
+from .budgeting import CanonicalTokenCounter
 from .contracts import (
     CompileRequest,
     CompiledResult,
@@ -16,9 +17,12 @@ from .contracts import (
 )
 from .finalize import finalize_packet
 from .dispatch import CompiledDispatch
+from .critic import ResolvedCriticTask, compile_critic, resolve_critic_task
+from .critic_runtime import CriticRuntimeConfig, compile_critic_for_lease
 from .errors import FormalRunPreparationRequired
 from .formal_runtime import (
     FormalLeaseCompiler,
+    FormalV2Selection,
     FormalRuntimeConfig,
     compile_formal_for_lease,
 )
@@ -60,8 +64,14 @@ from .runtime import (
 )
 
 __all__ = [
+    "CriticRuntimeConfig",
+    "ResolvedCriticTask",
+    "compile_critic",
+    "compile_critic_for_lease",
+    "resolve_critic_task",
     "ArtifactReader",
     "AttemptEvidence",
+    "CanonicalTokenCounter",
     "CharHeuristicTokenCounter",
     "CompileRequest",
     "CompiledDispatch",
@@ -75,6 +85,7 @@ __all__ = [
     "FormalLeaseCompiler",
     "FormalRunPreparationRequired",
     "FormalRuntimeConfig",
+    "FormalV2Selection",
     "FormalizationCompilation",
     "MappingArtifactReader",
     "LeaseSnapshotProvider",

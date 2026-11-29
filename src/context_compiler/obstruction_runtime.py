@@ -8,12 +8,14 @@ from commit_gate.state import ReadView
 from shared.vocab import RunDisposition, WorkerClass
 
 from .contracts import CompileRequest, PacketKind, TextBudget
+from .budgeting import TokenCounter
 from .dispatch import CompiledDispatch, LeaseLike
 from .errors import ContextValidationError
 from .obstruction import ObstructionTask, compile_obstruction
 from .resolvers import resolve_obstruction_task
 from .snapshot import ProofSnapshot, StaleSnapshotError
 from .snapshot_provider import JournalReader, LeaseSnapshotProvider
+from .selection import ContextSelectionPolicy, DEFAULT_CONTEXT_POLICY
 from .sources import ArtifactSource, RetrievalPlan, collect_sources
 
 __all__ = [
@@ -32,6 +34,7 @@ class ObstructionRuntimeConfig:
         {
             RunDisposition.STAGNATED.value,
             RunDisposition.COUNTEREXAMPLE.value,
+            RunDisposition.BUDGET_EXHAUSTED.value,
         }
     )
     max_tokens: int = 2_000
@@ -40,8 +43,13 @@ class ObstructionRuntimeConfig:
     max_nodes: int = 300
     kernel_id: str | None = None
     require_complete_retrieval: bool = True
+    selection_policy: ContextSelectionPolicy = DEFAULT_CONTEXT_POLICY
+    token_counter: TokenCounter | None = None
+    native_search_observations: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.native_search_observations) is not bool:
+            raise ContextValidationError("native_search_observations must be boolean")
         if not isinstance(self.consumer_worker_class, WorkerClass):
             raise ContextValidationError(
                 "consumer_worker_class must be a WorkerClass"
@@ -86,6 +94,10 @@ class ObstructionRuntimeConfig:
             raise ContextValidationError(
                 "require_complete_retrieval must be a boolean"
             )
+        if not isinstance(self.selection_policy, ContextSelectionPolicy):
+            raise ContextValidationError("selection_policy must be a ContextSelectionPolicy")
+        if self.token_counter is not None and not callable(getattr(self.token_counter, "count", None)):
+            raise ContextValidationError("token_counter must provide count(text)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +206,8 @@ def compile_obstruction_for_lease(
             f"obstruction retrieval is incomplete: {detail}"
         )
 
+    from mathproof.search_observations import read_native_search
+    observations = read_native_search(snapshot.view, artifacts, resolved.formal_run_id) if config.native_search_observations else None
     compilation = compile_obstruction(
         request,
         collection.bundle,
@@ -202,6 +216,9 @@ def compile_obstruction_for_lease(
         max_failed_states=config.max_failed_states,
         formal_run_id=resolved.formal_run_id,
         environment_hash=resolved.environment_hash,
+        selection_policy=config.selection_policy,
+        token_counter=config.token_counter,
+        native_search=observations,
     )
     return CompiledDispatch.from_compilation(
         lease=lease,

@@ -17,9 +17,11 @@ from context_compiler.contracts import (
     PacketKind,
     SourceBundle,
     SourceRef,
+    TextBudget,
     TheoremKernel,
 )
 from context_compiler.errors import ContextValidationError
+from context_compiler.budgeting import CharHeuristicTokenCounter
 from context_compiler.selection import (
     REASON_OVER_PREMISE_LIMIT,
     REASON_OVER_PRIOR_RUN_LIMIT,
@@ -162,6 +164,31 @@ class FormalCompilerTests(unittest.TestCase):
                           "max_tactic_steps": 40})
         self.assertEqual(req["budget"], {"max_steps": 500, "wall_clock_ms": 60000})
         self.assertEqual(req["goal_text"], "P n")
+
+    def test_ordered_local_hypotheses_survive_packet_and_wire_request(self):
+        hypotheses = ["n : Nat", "h : n > 0", "hn : P n"]
+        body = {**base_bodies()[ROOT], "hypotheses": hypotheses}
+        compilation = compile_formal(*make({ROOT: body}))
+        envelope = json.loads(compilation.packet.content)
+        self.assertEqual(compilation.payload.root_state["hypotheses"], hypotheses)
+        self.assertEqual(compilation.payload.to_schema_dict()["hypotheses"], hypotheses)
+        self.assertEqual(envelope["request"]["hypotheses"], hypotheses)
+        self.assertEqual(envelope["context"]["root_state"]["hypotheses"], hypotheses)
+        self.assertEqual(validate_schema("formal-search-request", envelope["request"]), [])
+
+    def test_explicit_empty_hypotheses_are_distinct_from_unspecified_context(self):
+        unspecified = compile_formal(*make())
+        explicit = compile_formal(*make({ROOT: {**base_bodies()[ROOT], "hypotheses": []}}))
+        self.assertNotIn("hypotheses", unspecified.payload.to_schema_dict())
+        self.assertEqual(explicit.payload.to_schema_dict()["hypotheses"], [])
+        self.assertNotEqual(unspecified.packet_digest, explicit.packet_digest)
+
+    def test_malformed_hypotheses_are_rejected_without_truncation_or_coercion(self):
+        for hypotheses in (None, "h : True", {"h": "True"}, [""], [1], ["h : True", None]):
+            with self.subTest(hypotheses=hypotheses):
+                body = {**base_bodies()[ROOT], "hypotheses": hypotheses}
+                with self.assertRaises(ContextValidationError):
+                    compile_formal(*make({ROOT: body}))
 
     def test_schema_request_validates(self):
         if validate_schema is None:
@@ -478,6 +505,36 @@ class FormalContextLimitTests(unittest.TestCase):
                          {"max_premises": 5, "max_prior_runs": 2, "max_transpositions": 1})
         self.assertEqual(out.manifest["budgets"]["formal_execution"],
                          {"max_steps": 500, "wall_clock_ms": 60000})
+        self.assertEqual(out.manifest["selection_policies"], ["weighted-mmr-v1"])
+        self.assertTrue(any(item.score_breakdown for item in out.result.selection_decisions))
+
+    def test_rendered_envelope_obeys_text_budget_and_audits_budget_drops(self):
+        request, bundle, reader, task, access = make()
+        full = compile_formal(request, bundle, reader, task, access)
+        counter = CharHeuristicTokenCounter()
+        budget = counter.count(full.packet.content) - 1
+
+        limited = compile_formal(
+            replace(request, text_budget=TextBudget(budget)), bundle, reader, task, access,
+            token_counter=counter,
+        )
+
+        self.assertLessEqual(counter.count(limited.packet.content), budget)
+        decisions_by_id = decisions(limited)
+        dropped = [item for item in decisions_by_id.values()
+                   if item.reason == "dropped: over text budget"]
+        self.assertTrue(dropped)
+        self.assertTrue(all(item.score_breakdown for item in dropped))
+        self.assertTrue(all(item.selection_policy == "weighted-mmr-v1" for item in dropped))
+        included_sources = {item.source_id for item in limited.payload.source_artifacts}
+        self.assertTrue(all(item.source_id not in included_sources for item in dropped))
+
+    def test_mandatory_formal_context_overflow_fails_explicitly(self):
+        request, bundle, reader, task, access = make()
+        with self.assertRaisesRegex(ContextValidationError, "mandatory formal context alone exceeds text budget"):
+            compile_formal(
+                replace(request, text_budget=TextBudget(1)), bundle, reader, task, access
+            )
 
     def test_premise_limit_keeps_verified_before_suggested(self):
         out = formal(FormalContextLimits(1, 10, 10))
@@ -517,13 +574,20 @@ class FormalContextLimitTests(unittest.TestCase):
                                extra=extra, access=access).packet_digest)
         self.assertEqual(len(digests), 1)
 
-    def test_prior_runs_keep_the_most_recent_first(self):
+    def test_prior_run_limit_uses_mmr_for_recency_and_diversity(self):
         extra, _ = many(count_runs=5)
         out = formal(FormalContextLimits(10, 2, 10), extra=extra)
         kept = [r.run_id for r in out.payload.prior_runs]
-        self.assertEqual(kept, [f"{P}/fr-23", f"{P}/fr-24"])
+        # The newest run ranks first; the older base run has a distinct summary
+        # and wins the remaining slot for diversity over near-identical runs.
+        self.assertEqual(set(kept), {f"{P}/fr-2", f"{P}/fr-24"})
         d = decisions(out)
-        for rid in (f"{P}/fr-2", f"{P}/fr-20", f"{P}/fr-21", f"{P}/fr-22"):
+        self.assertEqual(d[f"{P}/fr-24"].selection_policy, "weighted-mmr-v1")
+        self.assertGreater(d[f"{P}/fr-24"].score_breakdown["novelty"],
+                           d[f"{P}/fr-23"].score_breakdown["novelty"])
+        self.assertGreater(d[f"{P}/fr-2"].score_breakdown["mmr_score"],
+                           d[f"{P}/fr-23"].score_breakdown["mmr_score"])
+        for rid in (f"{P}/fr-20", f"{P}/fr-21", f"{P}/fr-22", f"{P}/fr-23"):
             self.assertFalse(d[rid].included)
             self.assertEqual(d[rid].reason, REASON_OVER_PRIOR_RUN_LIMIT)
 
@@ -596,3 +660,22 @@ class FormalContextLimitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_v2_export_keeps_source_and_goal_explicit_and_consolidates_budget():
+    payload = compile_formal(*make()).payload
+    payload = replace(payload, lean_name='Demo.target', lean_source_artifact=h('actual Lean source'), root_state={**payload.root_state, 'hypotheses':['n : Nat']})
+    selection = dict(deployment_id='mcts-prod', backend='mcts-actor-critic', profile='puct')
+    source = payload.to_v2_schema_dict(**selection, input_kind='source')
+    assert source['input'] == {'kind':'source', 'artifact_hash':payload.lean_source_artifact,
+                               'declaration':'Demo.target', 'starting_state':'binders-introduced'}
+    assert 'goal_text' not in source
+    assert 'lean_source_artifact' not in source
+    assert 'max_tactic_steps' not in source['search_policy']
+    assert source['budget']['max_steps'] == 40
+    assert validate_schema('formal-search-request', source) == []
+    goal = payload.to_v2_schema_dict(**selection, input_kind='goal', universe_levels=('u',))
+    assert goal['input']['hypotheses'] == ['n : Nat']
+    assert goal['input']['universe_levels'] == ['u']
+    with unittest.TestCase().assertRaises(ContextValidationError):
+        replace(payload, lean_name=None).to_v2_schema_dict(**selection, input_kind='source')

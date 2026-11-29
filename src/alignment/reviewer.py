@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Callable, Protocol
 
+from shared.llm_client import LLMRequestError, LLMResponseError
+from commit_gate.canon import content_hash
+
 from commit_gate.vocab import AlignmentLifecycle, AlignmentVerdict
 
 from .llm_client import HTTPLLMClient, LLMClientProtocol
@@ -97,9 +100,11 @@ class LLMAlignmentReviewer:
         self,
         llm_client: LLMClientProtocol | None = None,
         reviewer_id: str = "llm-alignment-reviewer-1",
+        *, strict: bool = False,
     ) -> None:
         self.llm_client = llm_client or HTTPLLMClient()
         self.reviewer_id = reviewer_id
+        self.strict = strict
 
     def review(self, request: AlignmentReviewRequest) -> AlignmentReviewResult:
         """Audit the alignment using the LLM intelligence engine."""
@@ -110,22 +115,52 @@ class LLMAlignmentReviewer:
             namespace=request.namespace,
         )
 
+        response_receipt = None
+        data = None
+        received = False
         try:
             data = self.llm_client.generate_json(
                 system_prompt=ALIGNMENT_REVIEWER_SYSTEM_PROMPT,
                 user_prompt=user_prompt,
             )
+            received = True
+            response_receipt = {'response_hash': content_hash(data)}
+            if self.strict:
+                if not isinstance(data, dict):
+                    raise ValueError('review must be a JSON object')
+                for name in ('quantifier_correspondence', 'domain_correspondence', 'reasoning', 'verdict', 'relation'):
+                    if not isinstance(data.get(name), str) or not data[name].strip():
+                        raise ValueError('review is missing an explicit explanation or verdict')
+                for name in ('selected_definitions_match', 'implication_to_target_explicit'):
+                    if type(data.get(name)) is not bool:
+                        raise ValueError('review criteria must be explicit JSON booleans')
+                for name in ('universe_assumptions', 'typeclass_assumptions', 'classical_assumptions', 'constructive_assumptions'):
+                    if not isinstance(data.get(name), list) or any(not isinstance(x, str) or not x.strip() for x in data[name]):
+                        raise ValueError('review assumptions must be explicit arrays of strings')
         except Exception as exc:
             # If the LLM call fails, return ambiguous outcome needing human review
+            if isinstance(exc, (LLMRequestError, LLMResponseError)):
+                category, delivery, retryable = exc.category, exc.delivery, exc.retryable
+                receipt = {**(getattr(self.llm_client, 'last_receipt', None) or {}), **exc.receipt}
+            elif isinstance(exc, ValueError) and received:
+                category, delivery, retryable = 'incomplete-criteria', 'received', True
+                receipt = response_receipt or {}
+            else:
+                category, delivery, retryable = 'transport-uncertain', 'uncertain', False
+                receipt = {}
+            diagnostic = {'category': category, 'delivery': delivery, 'retryable': retryable,
+                'receipt': receipt}
+            failure = 'LLM alignment review requires recovery: ' + category + '.'
             return AlignmentReviewResult(
                 verdict=AlignmentVerdict.AMBIGUOUS,
                 lifecycle=AlignmentLifecycle.REVIEW_NEEDED,
                 criteria=AlignmentCriteria(
                     relation="reformulation",
-                    notes=f"LLM review failed with error: {exc}",
+                    notes=failure,
                 ),
                 reviewer=self.reviewer_id,
-                reasoning=f"LLM review failed: {exc}",
+                reasoning=failure,
+                diagnostic=diagnostic,
             )
 
         raw_verdict = str(data.get("verdict", "ambiguous")).lower()
@@ -182,5 +217,10 @@ class LLMAlignmentReviewer:
             criteria=criteria,
             reviewer=self.reviewer_id,
             reasoning=str(data.get("reasoning", "")),
+            diagnostic={'category': 'received' if (verdict == AlignmentVerdict.ALIGNED
+                and lifecycle == AlignmentLifecycle.REVIEWED and raw_relation == 'exact'
+                and criteria.selected_definitions_match and criteria.implication_to_target_explicit)
+                else 'semantic-review', 'delivery': 'received', 'retryable': False,
+                'receipt': response_receipt or {}},
         )
 

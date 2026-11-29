@@ -266,6 +266,7 @@ class ReplayStatus(StrEnum):
 
     VERIFIED = "verified"
     REJECTED = "rejected"
+    INCONCLUSIVE = "inconclusive"
 
 
 class ObstructionKind(StrEnum):
@@ -326,10 +327,13 @@ ANNOTATION_FIELDS = frozenset(
         "pln_confidence",
         "proof_number",
         "disproof_number",
+        "proof_number_priority",
+        "disproof_number_priority",
         "depth",
         "estimated_execution_cost",
         "state_novelty",
         "transposition_count",
+        "transposition_novelty",
         "failure_family",
         "dependency_centrality",
         "expected_information_gain",

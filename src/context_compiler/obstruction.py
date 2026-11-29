@@ -35,7 +35,9 @@ as the budget shrinks, they therefore drop in the reverse order.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import json
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from shared.vocab import (
@@ -59,13 +61,16 @@ from .contracts import (
     TextBudget,
     TheoremKernel,
 )
-from .budgeting import Section, fit_sections
+from .budgeting import CanonicalTokenCounter, Section, fit_sections, token_counter_manifest
 from .errors import ContextValidationError
 from .finalize import _json_value, finalize_packet
 from .selection import (
+    ContextSelectionPolicy,
+    DEFAULT_CONTEXT_POLICY,
     REASON_OVER_FAILED_STATE_LIMIT,
     REASON_OVER_TEXT_BUDGET,
     duplicate_reason,
+    text_similarity,
 )
 
 __all__ = [
@@ -267,10 +272,19 @@ class TokenCounter(Protocol):
 class CharHeuristicTokenCounter(TokenCounter):
     """Deterministic ~4-characters-per-token estimate with no dependencies."""
 
+    chars_per_token = 4
+
     def count(self, text: str) -> int:
         if not text:
             return 0
-        return (len(text) + 3) // 4
+        return (len(text) + self.chars_per_token - 1) // self.chars_per_token
+
+    def manifest_config(self) -> dict[str, object]:
+        return {
+            "algorithm": "character-length-heuristic",
+            "chars_per_token": self.chars_per_token,
+            "unit": "estimated tokens",
+        }
 
 
 @dataclass(frozen=True)
@@ -377,6 +391,7 @@ class ObstructionPayload:
     minimal_state_artifact: str
     diagnostic_artifacts: tuple[str, ...]
     source_artifacts: tuple[SourceRef, ...]
+    native_search: dict | None = None
 
     def __post_init__(self) -> None:
         if OBSTRUCTION_ID_RE.fullmatch(self.obstruction_id) is None:
@@ -453,7 +468,10 @@ class ObstructionPayload:
 
     def to_dict(self) -> dict[str, Any]:
         """The complete payload, including research questions and sources."""
-        return _json_value(self)
+        value = _json_value(self)
+        if self.native_search is None:
+            value.pop("native_search", None)
+        return value
 
     def to_schema_dict(self) -> dict[str, Any]:
         """Projection matching ``schemas/obstruction.schema.json`` exactly."""
@@ -484,6 +502,8 @@ class ObstructionPayload:
             payload["evidence"] = evidence
         if self.suggested_escalation is not None:
             payload["suggested_escalation"] = self.suggested_escalation
+        if self.native_search is not None:
+            payload["native_search"] = self.native_search
         return payload
 
 
@@ -511,6 +531,8 @@ class _Section:
     mandatory: bool
     source_ids: tuple[str, ...] = ()
     priority: int = 0  # optional sections only; lower = kept first
+    features: Mapping[str, float] | None = None
+    diversity_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -873,17 +895,25 @@ def _derive_suspected(
             recorded_note = str(entry["note"])
 
     if repeated_failure_family:
-        add(
-            SuspectedCause(
-                hypothesis=(
-                    "The environment lacks the symbol or lemma used by the "
-                    f"failing tactics (failure family {repeated_failure_family!r})."
-                ),
-                basis=EvidenceKind.HEURISTIC_OPTIMIZER,
-                note=f"same failure family across {len(attempts)} recorded attempts",
-                source_ids=obstruction_sources,
-            )
-        )
+        matching = [attempt for attempt in records.attempts
+                    if attempt.failure_family == repeated_failure_family
+                    and attempt.executor_result is not ExecutorResult.LEAN_ACCEPTED]
+        count = len(matching)
+        noun = "attempt" if count == 1 else "attempts"
+        hypothesis = f"Failure family {repeated_failure_family!r} appears in {count} recorded {noun}."
+        hashes = {attempt.diagnostic_hash for attempt in matching}
+        sources = obstruction_sources
+        note = ""
+        for diagnostic in records.diagnostics:
+            if diagnostic.artifact_hash not in hashes:
+                continue
+            unknown = re.match(r"unknown (?:identifier|constant)[: ]+['`‘]?([\w.]+)", diagnostic.text, re.I)
+            if unknown:
+                note = f"Lean reported an unknown declaration {unknown.group(1)!r}."
+                sources = (*sources, diagnostic.source_id)
+                break
+        add(SuspectedCause(hypothesis=hypothesis, basis=EvidenceKind.HEURISTIC_OPTIMIZER,
+                           note=note, source_ids=sources))
     add(
         SuspectedCause(
             hypothesis=_hypothesis_for_kind(kind),
@@ -910,10 +940,18 @@ def _derive_suspected(
 
 
 def _hypothesis_for_kind(kind: ObstructionKind) -> str:
-    return (
-        f"Obstruction kind {kind.value!r} points at a structural gap rather "
-        "than an exhausted search."
-    )
+    if kind is ObstructionKind.RESOURCE:
+        return "A configured resource bound stopped this attempt; this does not establish a missing mathematical lemma."
+    if kind is ObstructionKind.SEARCH_POLICY:
+        return "The current proposal or scheduling policy may be limiting progress; this is a conjectured cause, not a mathematical gap."
+    if kind in {ObstructionKind.ELABORATION, ObstructionKind.TYPECLASS, ObstructionKind.COERCION}:
+        return f"The {kind.value} classification suggests a technical obstruction; inspect its diagnostic before proposing a mathematical repair."
+    if kind is ObstructionKind.UNKNOWN:
+        return "The cause is unknown; the recorded failure does not distinguish a mathematical gap from a technical or search limitation."
+    if kind is ObstructionKind.LIKELY_FALSE:
+        return "The statement may be false; this classification is not a refutation without checkable counterexample evidence."
+    return f"The {kind.value!r} classification suggests a possible mathematical or representation gap; it remains an unverified attribution."
+
 
 
 def _derive_questions(
@@ -924,6 +962,14 @@ def _derive_questions(
     environment_hash: str,
     supplied: Sequence[str],
 ) -> tuple[str, ...]:
+    def compact(values: Sequence[str], limit: int) -> str:
+        unique = _ordered_unique(values)
+        preview = unique[:limit]
+        rendered = ", ".join(preview)
+        if len(unique) > limit:
+            rendered += f", and {len(unique) - limit} more"
+        return rendered
+
     questions: list[str] = []
     for question in supplied:
         _require_str("research_question", question)
@@ -935,15 +981,22 @@ def _derive_questions(
         if failure.hypotheses:
             evidence.append(f"hypotheses={'; '.join(failure.hypotheses)!r}")
         if failure.attempts:
-            attempts = ", ".join(
-                attempt.tactic_family
-                + (f" with {', '.join(attempt.premises)}" if attempt.premises else "")
-                for attempt in failure.attempts
+            tactic_families = compact(
+                [attempt.tactic_family for attempt in failure.attempts], 6
             )
-            evidence.append(f"attempts={attempts!r}")
+            evidence.append(
+                f"attempts={len(failure.attempts)} across tactic families="
+                f"{tactic_families!r}"
+            )
+            premise_names = compact(
+                [premise for attempt in failure.attempts for premise in attempt.premises],
+                8,
+            )
+            if premise_names:
+                evidence.append(f"candidate premises={premise_names!r}")
         if failure.diagnostics:
-            diagnostics = "; ".join(
-                diagnostic.text for diagnostic in failure.diagnostics
+            diagnostics = compact(
+                [diagnostic.text for diagnostic in failure.diagnostics], 2
             )
             evidence.append(f"diagnostics={diagnostics!r}")
         question = (
@@ -1089,23 +1142,28 @@ def _render_states(observed: Sequence[ObservedFailure]) -> tuple[str, ...]:
 
 
 def _render_attempts(observed: Sequence[ObservedFailure]) -> tuple[str, ...]:
-    lines: list[str] = []
-    for failure in observed:
-        for attempt in failure.attempts:
-            premises = ", ".join(attempt.premises)
-            line = (
-                f"- {attempt.attempt_id} state={attempt.state_id} "
-                f"tactic={attempt.tactic_family} premises=[{premises}] "
-                f"result={attempt.executor_result.value}"
-            )
-            if attempt.diagnostic_hash:
-                line += f" diagnostic={attempt.diagnostic_hash}"
-            if attempt.failure_family:
-                line += f" failure-family={attempt.failure_family}"
-            lines.append(line)
+    lines = [
+        _render_attempt(attempt)
+        for failure in observed
+        for attempt in failure.attempts
+    ]
     if not lines:
         lines.append("- (no attempts recorded for the selected states)")
     return tuple(lines)
+
+
+def _render_attempt(attempt: AttemptEvidence) -> str:
+    premises = ", ".join(attempt.premises)
+    line = (
+        f"- {attempt.attempt_id} state={attempt.state_id} "
+        f"tactic={attempt.tactic_family} premises=[{premises}] "
+        f"result={attempt.executor_result.value}"
+    )
+    if attempt.diagnostic_hash:
+        line += f" diagnostic={attempt.diagnostic_hash}"
+    if attempt.failure_family:
+        line += f" failure-family={attempt.failure_family}"
+    return line
 
 
 def _render_diagnostics(observed: Sequence[ObservedFailure]) -> tuple[str, ...]:
@@ -1155,14 +1213,11 @@ def _render(sections: Sequence[_Section]) -> str:
 
 
 def _fit_to_budget(
-    sections: Sequence[_Section], budget: TextBudget, counter: TokenCounter
-) -> tuple[str, tuple[str, ...]]:
-    """Fit sections to ``budget`` with the shared policy.
-
-    Returns the rendered text and the titles of the optional sections that
-    were dropped.  Raises if the mandatory sections alone do not fit.
-    """
-    fit = fit_sections(
+    sections: Sequence[_Section], budget: TextBudget, counter: TokenCounter,
+    policy: ContextSelectionPolicy = DEFAULT_CONTEXT_POLICY,
+) -> Any:
+    """Fit sections with weighted relevance and deterministic MMR selection."""
+    return fit_sections(
         [
             Section(
                 key=section.title,
@@ -1170,14 +1225,17 @@ def _fit_to_budget(
                 body="\n".join(section.lines),
                 priority=section.priority,
                 mandatory=section.mandatory,
+                features=section.features,
+                similarity_text="\n".join(section.lines),
+                diversity_keys=section.diversity_keys,
             )
             for section in sections
         ],
         budget,
         counter,
         render=_render_fitted,
+        policy=policy,
     )
-    return fit.text, tuple(section.key for section in fit.dropped)
 
 
 def _render_fitted(sections: Sequence[Section]) -> str:
@@ -1204,7 +1262,9 @@ def compile_obstruction(
     max_failed_states: int = 3,
     formal_run_id: str | None = None,
     environment_hash: str | None = None,
-    compiler_version: str = "context/1",
+    selection_policy: ContextSelectionPolicy = DEFAULT_CONTEXT_POLICY,
+    native_search: dict | None = None,
+    compiler_version: str = "context/2",
     rendering_version: str = "text/1",
 ) -> ObstructionCompilation:
     """Compile recorded search failures into an obstruction packet.
@@ -1224,9 +1284,11 @@ def compile_obstruction(
         raise ContextValidationError("bundle must be a SourceBundle")
     if not isinstance(task, ObstructionTask):
         raise ContextValidationError("task must be an ObstructionTask")
+    if not isinstance(selection_policy, ContextSelectionPolicy):
+        raise ContextValidationError("selection_policy must be a ContextSelectionPolicy")
     max_failed_states = _require_positive("max_failed_states", max_failed_states)
 
-    counter: TokenCounter = token_counter or CharHeuristicTokenCounter()
+    counter: TokenCounter = token_counter if token_counter is not None else CanonicalTokenCounter()
     if not isinstance(counter, TokenCounter):
         raise ContextValidationError("token_counter must provide count(text)")
 
@@ -1299,9 +1361,10 @@ def compile_obstruction(
         tactic_families_considered=families,
         repeated_failure_family=repeated_family,
         suggested_escalation=_escalation(records, kind),
-        minimal_state_artifact=selected[0].exact_state_hash,
+        minimal_state_artifact=(records.obstruction or {}).get('minimal_state_artifact') or selected[0].exact_state_hash,
         diagnostic_artifacts=diagnostic_hashes,
         source_artifacts=bundle.sources,
+        native_search=deepcopy(native_search),
     )
 
     sections = _build_sections(
@@ -1312,10 +1375,50 @@ def compile_obstruction(
         run_id=run_id,
         env_hash=env_hash,
     )
-    if request.text_budget is None:
-        content, dropped = _render(sections), ()
+    if native_search is not None:
+        if native_search.get('run_id') != run_id:
+            raise ContextValidationError('native observations belong to another formal run')
+        compiler_version, rendering_version = 'context/3', 'text/2'
+        aggregate = {k: v for k, v in native_search.items() if k != 'examples'}
+        # The fitted aggregate below reports exactly the delivered examples.
+        sections = (*sections, _Section('Native search observations',
+            (json.dumps(aggregate, sort_keys=True, ensure_ascii=True),), True),
+            *(_Section(f'Native trial {e["trial"]}',
+                (json.dumps(e, sort_keys=True, ensure_ascii=True),), False, priority=0)
+                for e in native_search.get('examples', [])))
+    if repeated_family:
+        rendering_version += "+failure-count-v1"
+    active = sections
+    removed: set[str] = set()
+    score_breakdowns, selection_reasons = {}, {}
+    for _ in range(len(sections) + 2):
+        fit = _fit_to_budget(active, request.text_budget or TextBudget(_UNBOUNDED), counter, selection_policy)
+        score_breakdowns.update(fit.score_breakdowns)
+        selection_reasons.update(fit.reasons)
+        removed.update(section.key for section in fit.dropped)
+        if native_search is None:
+            break
+        delivered = deepcopy(native_search)
+        delivered['examples'] = [e for e in delivered['examples'] if f'Native trial {e["trial"]}' not in removed]
+        coverage = delivered['coverage']
+        coverage.update(selected=len(native_search['examples']), included=len(delivered['examples']),
+            omitted_by_text_budget=len(native_search['examples']) - len(delivered['examples']))
+        if coverage.get('total') is not None:
+            coverage['omitted'] = coverage['total'] - coverage['included']
+        aggregate = {k: v for k, v in delivered.items() if k != 'examples'}
+        lines = (json.dumps(aggregate, sort_keys=True, ensure_ascii=True),)
+        current = next(section for section in active if section.title == 'Native search observations')
+        payload = replace(payload, native_search=delivered)
+        if current.lines == lines:
+            break
+        # Never reintroduce an omitted section when coverage metadata changes
+        # token cost. This makes fitting deterministic and monotonically bounded.
+        active = tuple(replace(section, lines=lines) if section.title == current.title else section
+            for section in active if section.title not in removed)
     else:
-        content, dropped = _fit_to_budget(sections, request.text_budget, counter)
+        raise ContextValidationError('native observation coverage did not reach a stable budget fit')
+    content = fit.text
+    dropped = tuple(section.title for section in sections if section.title in removed)
 
     kernel = task.kernel
     decisions = (
@@ -1335,6 +1438,9 @@ def compile_obstruction(
             section_of=_section_index(sections),
             dropped=set(dropped),
             left_out=left_out,
+            score_breakdowns=score_breakdowns,
+            selection_reasons=selection_reasons,
+            selection_policy=selection_policy.name,
         ),
     )
 
@@ -1352,7 +1458,15 @@ def compile_obstruction(
         decisions,
         compiler_version=compiler_version,
         rendering_version=rendering_version,
+        selection_policy_configs={selection_policy.name: selection_policy.manifest_config(
+            cost_normalization="counter.count(render([section])) / text_budget.max_tokens",
+        )},
+        token_counter_config=token_counter_manifest(counter),
+        extra_budgets={"native_observation_coverage": payload.native_search["coverage"]} if native_search is not None else None,
     )
+    if native_search is not None:
+        result = replace(result, manifest={**result.manifest, "native_search": {
+            key: value for key, value in payload.native_search.items() if key not in {"examples", "repeated_command_sets"}}})
     return ObstructionCompilation(payload=payload, packet=packet, result=result)
 
 
@@ -1415,13 +1529,8 @@ def _build_sections(
         if source.source_type == FORMAL_STATE_TYPE
         and source.source_id in selected_ids
     )
-    attempt_sources = tuple(
-        source.source_id
-        for source in bundle.sources
-        if source.source_type == ATTEMPT_TYPE
-        and any(
-            attempt.attempt_id == source.source_id for failure in payload.observed for attempt in failure.attempts
-        )
+    attempts = tuple(
+        attempt for failure in payload.observed for attempt in failure.attempts
     )
     diagnostic_sources = tuple(
         source.source_id
@@ -1429,8 +1538,17 @@ def _build_sections(
         if source.source_type == DIAGNOSTIC_TYPE
         and source.content_hash in set(payload.diagnostic_artifacts)
     )
+    source_type_count = len({source.source_type for source in bundle.sources})
+    source_count = max(len(bundle.sources), 1)
+    reference_text = task.kernel.statement + " " + " ".join(failure.target for failure in payload.observed)
+    diagnostic_text = " ".join(_render_diagnostics(payload.observed))
+    source_text = " ".join(_render_sources(bundle))
+    mechanism_counts: dict[tuple[str, str], int] = {}
+    for attempt in attempts:
+        mechanism = (attempt.tactic_family, attempt.failure_family or "unknown")
+        mechanism_counts[mechanism] = mechanism_counts.get(mechanism, 0) + 1
 
-    return (
+    sections = [
         _Section(
             title=_HEADER_TITLE,
             lines=_render_header(
@@ -1455,19 +1573,85 @@ def _build_sections(
             mandatory=True,
             source_ids=state_sources,
         ),
-        _Section(
-            title=_ATTEMPTS_TITLE,
-            lines=_render_attempts(payload.observed),
-            mandatory=False,
-            source_ids=attempt_sources,
-            priority=1,
-        ),
+    ]
+    for attempt in attempts:
+        failure_family = attempt.failure_family or "unknown"
+        mechanism = (attempt.tactic_family, failure_family)
+        similarity_text = _render_attempt(attempt)
+        title = (
+            f"{_ATTEMPTS_TITLE} [{attempt.attempt_id}; tactic={attempt.tactic_family}; "
+            f"failure={failure_family}]"
+        )
+        sections.append(
+            _Section(
+                title=title,
+                lines=(similarity_text,),
+                mandatory=False,
+                source_ids=(attempt.source_id,),
+                priority=1,
+                features={
+                    "dependency": 0.7,
+                    "ancestry": 1.0,
+                    "semantic_similarity": text_similarity(similarity_text, reference_text),
+                    "verification": 0.8,
+                    "failure": 1.0,
+                    "pln": 0.5,
+                    "proof_number": 0.5,
+                    "novelty": 1.0 / mechanism_counts[mechanism],
+                },
+                diversity_keys=(
+                    f"tactic:{attempt.tactic_family}",
+                    f"failure:{failure_family}",
+                    f"executor:{attempt.executor_result.value}",
+                    f"state:{attempt.state_id}",
+                    f"source:{attempt.source_id}",
+                ),
+            )
+        )
+    if not attempts:
+        sections.append(
+            _Section(
+                title=_ATTEMPTS_TITLE,
+                lines=("- (no attempts recorded for the selected states)",),
+                mandatory=False,
+                priority=1,
+                features={
+                    "dependency": 0.5, "ancestry": 0.5,
+                    "semantic_similarity": 0.0, "verification": 0.5,
+                    "failure": 0.5, "pln": 0.5, "proof_number": 0.5,
+                    "novelty": 0.5,
+                },
+            )
+        )
+    diagnostic_features = {
+        "dependency": 0.4,
+        "ancestry": 0.8,
+        "semantic_similarity": text_similarity(diagnostic_text, reference_text),
+        "verification": 0.4,
+        "failure": 0.8,
+        "pln": 0.5,
+        "proof_number": 0.5,
+        "novelty": 0.5 + 0.5 * len(set(payload.diagnostic_artifacts)) / max(len(diagnostic_sources), 1),
+    }
+    source_features = {
+        "dependency": 0.5,
+        "ancestry": 0.5,
+        "semantic_similarity": text_similarity(source_text, reference_text),
+        "verification": 0.5,
+        "failure": 0.5,
+        "pln": 0.5,
+        "proof_number": 0.5,
+        "novelty": source_type_count / source_count,
+    }
+
+    sections.extend((
         _Section(
             title=_DIAGNOSTICS_TITLE,
             lines=_render_diagnostics(payload.observed),
             mandatory=False,
             source_ids=diagnostic_sources,
             priority=2,
+            features=diagnostic_features,
         ),
         _Section(
             title=_SUSPECTED_TITLE,
@@ -1485,8 +1669,10 @@ def _build_sections(
             mandatory=False,
             source_ids=tuple(source.source_id for source in bundle.sources),
             priority=3,
+            features=source_features,
         ),
-    )
+    ))
+    return tuple(sections)
 
 
 def _identity_source_ids(bundle: SourceBundle) -> tuple[str, ...]:
@@ -1516,6 +1702,9 @@ def _decisions(
     section_of: Mapping[str, str],
     dropped: set[str],
     left_out: Mapping[str, str],
+    score_breakdowns: Mapping[str, Mapping[str, float]],
+    selection_reasons: Mapping[str, str],
+    selection_policy: str,
 ) -> tuple[SelectionDecision, ...]:
     state_status = {
         state.source_id: state.status.value for state in records.states
@@ -1586,8 +1775,12 @@ def _decisions(
             else:
                 included, reason = False, "recorded obstruction or run not used"
 
+        score_breakdown = score_breakdowns.get(section) if section is not None else None
+        selection_reason = selection_reasons.get(section) if section is not None else None
         if included and section is not None and section in dropped:
-            included, reason = False, REASON_OVER_TEXT_BUDGET
+            included, reason = False, selection_reason or REASON_OVER_TEXT_BUDGET
+        elif included and selection_reason is not None:
+            reason = selection_reason
 
         decisions.append(
             SelectionDecision(
@@ -1596,6 +1789,9 @@ def _decisions(
                 status=status,
                 included=included,
                 reason=reason,
+                selection_score=(score_breakdown.get("mmr_score") if score_breakdown else None),
+                score_breakdown=score_breakdown or {},
+                selection_policy=selection_policy if score_breakdown else None,
             )
         )
     return tuple(decisions)
