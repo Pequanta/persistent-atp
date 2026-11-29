@@ -42,11 +42,17 @@ RUN python -c 'import os,subprocess; from pathlib import Path; base=Path("/opt/a
 FROM build-base AS provider-packages
 RUN --mount=type=cache,target=/root/.cache/uv python deploy/build-assets.py provider
 
+FROM build-base AS source-identity
+COPY . /build/
+RUN mkdir -p /opt/atp && python -m omegaclaw.deployment_manifest --manifest deploy/runtime-manifest.json --root /build source-identity --output /opt/atp/runtime-source.json
+
 FROM ${PROVIDER_BASE} AS assets
+COPY --from=source-identity /opt/atp/runtime-source.json /opt/atp/runtime-source.json
 COPY --from=mork /opt/atp/native/lib /opt/atp/native/lib
 COPY --from=mork /opt/atp/native/mork-build/build-report.json /opt/atp/native/evidence/mork-build.json
 COPY --from=mork /opt/atp/native/mork-build/native-coverage.json /opt/atp/native/evidence/mork-coverage.json
 COPY --from=lean-dependencies /opt/atp/native/mathlib /opt/atp/native/mathlib
 COPY --from=lean-dependencies /opt/atp/native/pantograph /opt/atp/native/pantograph
+COPY --from=lean-dependencies /opt/atp/native/evidence/lean-build.json /opt/atp/native/evidence/lean-build.json
 COPY --from=lean-dependencies /opt/atp/toolchain /opt/atp/toolchain
 COPY --from=provider-packages /opt/atp/provider /opt/atp/provider
