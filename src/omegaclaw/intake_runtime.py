@@ -409,7 +409,7 @@ class IntakeWorkflow:
         if not state:
             # Capability I/O happens before leasing, outside the shared lock.
             selected = service.formal.deployment(service.formal.client())
-            identity, _, deployment = selected
+            identity, profile, deployment = selected
             audit_profile = service.formal.reuse_profile(deployment=selected)
             with service.lock:
                 claim = service.view.node(target_claim_id)
@@ -447,7 +447,7 @@ class IntakeWorkflow:
                 state = {'contract_manifest': MANIFEST_HASH, 'config_hash': self.config.checkpoint_hash(),
                     'proof_id': proof, 'claim_id': target_claim_id, 'declaration_id': f'{proof}/fd-{number}',
                     'environment_id': f'{proof}/env-{number}', 'alignment_id': f'{proof}/al-{number}',
-                    'provider_url': service.formal.config.url, 'deployment_id': identity,
+                    'provider_url': service.formal.config.url, 'deployment_id': identity, 'formal_profile': profile,
                     'environment_hash': deployment['environment_hash'], 'provider_environment_id': deployment['environment_id'],
                     'claim': {'id': target_claim_id, 'label': 'Claim', 'fields': dict(claim.fields)},
                     'spec': spec, 'dependencies': dependencies, 'draft_lease': lease, 'phase': 'prepared'}
@@ -468,7 +468,10 @@ class IntakeWorkflow:
                     state['refinement_artifact'] = refinement_state['lineage_artifact']
                 self._save(operation, state)
         try:
-            if state['provider_url'] != service.formal.config.url:
+            if (state['provider_url'] != service.formal.config.url
+                    or service.formal.config.deployment_id and state['deployment_id'] != service.formal.config.deployment_id
+                    or state.get('formal_profile') and service.formal.config.profile
+                    and state['formal_profile'] != service.formal.config.profile):
                 raise ValueError('intake provider changed; reconcile the admitted operation')
             if cancelled():
                 return {'ready': False, 'cancelled': True}
@@ -561,6 +564,8 @@ class IntakeWorkflow:
                                 'parent_refinement_artifact', state['refinement_artifact'], prior=None))
                         ops += [UpsertNode('Environment', state['environment_id'], {'toolchain': self.config.toolchain,
                             'environment_hash': state['environment_hash'], 'provider_environment_id': state['provider_environment_id'],
+                            **({'formal_deployment': state['deployment_id'], 'formal_profile': state['formal_profile']}
+                                if state.get('formal_profile') else {}),
                             **({'audit_environment_artifact': state['audit_environment']['profile_artifact']}
                                 if state.get('audit_environment') else {})}),
                             AddEdge('PINNED_ENVIRONMENT', state['declaration_id'], state['environment_id'], state['environment_id'] + '-pin')]

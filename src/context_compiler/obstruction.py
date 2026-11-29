@@ -1609,10 +1609,13 @@ def _build_sections(
             )
         )
     if not attempts:
+        message = "- (no attempts recorded for the selected states)"
+        if (payload.native_search or {}).get('backend') == 'mcts-actor-critic':
+            message = "- Individual tactic outcomes are unavailable in the MCTS summary."
         sections.append(
             _Section(
                 title=_ATTEMPTS_TITLE,
-                lines=("- (no attempts recorded for the selected states)",),
+                lines=(message,),
                 mandatory=False,
                 priority=1,
                 features={

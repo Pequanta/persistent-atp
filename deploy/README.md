@@ -195,3 +195,45 @@ Docker cache reuse is permitted and recorded; these commands do not claim a
 cold build. No image publication is performed by these checks.
 
 Existing intake, bounded and parent-refinement checkpoints using the previous configuration hash can resume only when every original setting still matches. They retain the original one-review limit, deadline and saved identities; an uncertain old model call is not repeated automatically. New operations use the configured review limit.
+
+### External MCTS formal provider
+
+The base Compose file uses the bundled `constructed` deployment and
+`constructed-best-first-v1` profile. For an already running formal-v2 MCTS
+provider published on host port 8000, use receiver images built from this checkout
+and a fresh Compose project. When the native-assets image is already installed,
+the MCTS path needs the reference and production receiver images:
+
+```bash
+docker compose --profile reference build reference-init
+docker build -f deploy/receiver.Dockerfile --target production -t persistent-atp/receiver-production:local .
+```
+
+Configure the usual intake provider and credentials for informal theorem requests,
+then start the receiver:
+
+```bash
+docker compose -p atp-mcts -f compose.full.yaml -f compose.mcts.yaml up -d --wait receiver
+```
+
+The overlay selects `mcts-source-aware` / `puct`, skips the bundled GNN
+provider and asset download, and disables verified lemma reuse. Binding
+initialization and the receiver use the same `PERSISTENT_ATP_FORMAL_URL`,
+`PERSISTENT_ATP_FORMAL_DEPLOYMENT`, and `PERSISTENT_ATP_FORMAL_PROFILE`.
+Unset old overrides before switching. To use a shared Docker network, attach
+both receiver and binding-init to it and set the URL to the provider's service
+address. A host receiver can use `http://127.0.0.1:8000`.
+
+Initialization persists the advertised backend, environment hash, model and
+profile configuration in `formal-binding.json`. A changed pin requires a fresh
+installation. GNN reuse retains its native environment validation. MCTS search
+and obstruction research are available with reuse disabled. Its search summaries
+contain aggregate counters, and per-tactic observations are unavailable.
+
+To exercise the managed exhaustion gate against two running providers:
+
+```bash
+ATP_TEST_GNN_URL=http://127.0.0.1:18081 ATP_TEST_MCTS_URL=http://127.0.0.1:8000 \
+  ATP_TEST_FORMAL_EVIDENCE=.runs/dual-formal-acceptance \
+  .venv/bin/python -m pytest -q src/omegaclaw/tests/test_dual_formal_search.py
+```

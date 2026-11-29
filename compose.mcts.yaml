@@ -1,0 +1,22 @@
+# External formal-v2 provider with a published host port. Use with compose.full.yaml.
+x-mcts-settings: &mcts-settings
+  PERSISTENT_ATP_FORMAL_URL: ${PERSISTENT_ATP_FORMAL_URL:-http://host.docker.internal:8000}
+  PERSISTENT_ATP_FORMAL_DEPLOYMENT: ${PERSISTENT_ATP_FORMAL_DEPLOYMENT:-mcts-source-aware}
+  PERSISTENT_ATP_FORMAL_PROFILE: ${PERSISTENT_ATP_FORMAL_PROFILE:-puct}
+  PERSISTENT_ATP_INTAKE_LEMMA_REUSE: disabled
+services:
+  assets-init:
+    profiles: [bundled-gnn]
+  provider:
+    profiles: [bundled-gnn]
+  binding-init:
+    image: persistent-atp/receiver:local
+    entrypoint: [python, -m, omegaclaw.deployment]
+    command: [init-binding]
+    environment: *mcts-settings
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on: !override
+      installation-init: {condition: service_completed_successfully}
+  receiver:
+    environment: *mcts-settings
+    extra_hosts: ["host.docker.internal:host-gateway"]

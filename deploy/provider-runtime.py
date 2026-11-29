@@ -75,6 +75,10 @@ def prepare_assets(manifest):
 
 
 def binding_configuration(manifest):
+    command = ['/opt/atp/admin/bin/python', '-m', 'omegaclaw.deployment', 'init-binding']
+    if os.environ.get('PERSISTENT_ATP_INTAKE_LEMMA_REUSE') == 'disabled':
+        subprocess.run(command, check=True)
+        return {'binding_verified': True}
     from maths_ai.api.config import ServiceConfig
     from maths_ai.formal.frozen_runtime import FrozenRuntime
     from maths_ai.gnn_inference.atp_lean_gnn.native_session import lean_environment
@@ -82,7 +86,7 @@ def binding_configuration(manifest):
     provider_manifest = runtime.environment()
     native = Path(manifest['paths']['native'])
     lean, env = lean_environment(str(native / 'mathlib'), str(native / 'pantograph'))
-    configuration = {'deployment_id': manifest['provider']['deployment'],
+    configuration = {'deployment_id': os.environ.get('PERSISTENT_ATP_FORMAL_DEPLOYMENT') or manifest['provider']['deployment'],
         'environment_id': 'mathlib-4.10-rc1-constructed-v1', 'provider_manifest': provider_manifest,
         'toolchain': manifest['native']['lean_toolchain'], 'lean': lean,
         'project_root': str(native / 'mathlib'), 'library_paths': env['LEAN_PATH'].split(os.pathsep),
@@ -90,8 +94,7 @@ def binding_configuration(manifest):
         'pantograph_root': str(native / 'pantograph')}
     path = Path('/tmp/binding-configuration.json')
     path.write_text(json.dumps(configuration))
-    subprocess.run(['/opt/atp/admin/bin/python', '-m', 'omegaclaw.deployment', 'init-binding',
-        '--configuration', str(path)], check=True)
+    subprocess.run([*command, '--configuration', str(path)], check=True)
     return {'binding_verified': True}
 
 

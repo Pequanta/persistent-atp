@@ -31,7 +31,7 @@ def receiver(root, monkeypatch, responses, *, create=True):
         formal_config=FormalProviderConfig('http://fixture', deployment_id='fixture', mode='scripted-test'),
         intake_config=IntakeConfig('DeepSeek', 'fixture-lean'))
     monkeypatch.setattr(service.formal, 'client', lambda: None)
-    monkeypatch.setattr(service.formal, 'deployment', lambda _client: ('fixture', {}, {
+    monkeypatch.setattr(service.formal, 'deployment', lambda _client: ('fixture', 'bounded', {
         'environment_hash': 'sha256:' + 'a' * 64, 'environment_id': 'fixture-lean',
     }))
     if create:

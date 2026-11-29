@@ -72,8 +72,8 @@ def main(argv=None):
     init.add_argument('--additional-state', action='append', default=[])
     binding = sub.add_parser('init-binding')
     binding.add_argument('--installation', default='/installation')
-    binding.add_argument('--configuration', required=True)
-    binding.add_argument('--provider-url', default='http://provider:8000')
+    binding.add_argument('--configuration')
+    binding.add_argument('--provider-url', default=os.environ.get('PERSISTENT_ATP_FORMAL_URL') or 'http://provider:8000')
     sub.add_parser('serve-production')
     probe = sub.add_parser('probe')
     probe.add_argument('--url', default='http://127.0.0.1:8765/ready')
@@ -94,19 +94,28 @@ def main(argv=None):
         elif args.command == 'init-binding':
             from .formal_runtime import FormalProviderConfig, FormalWorkflow
             workflow = FormalWorkflow(None, FormalProviderConfig(args.provider_url,
-                deployment_id='constructed', profile='constructed-best-first-v1'))
+                deployment_id=os.environ.get('PERSISTENT_ATP_FORMAL_DEPLOYMENT') or 'constructed',
+                profile=os.environ.get('PERSISTENT_ATP_FORMAL_PROFILE') or 'constructed-best-first-v1',
+                token=os.environ.get('PERSISTENT_ATP_FORMAL_TOKEN') or None))
             selected = workflow.deployment(workflow.client())
-            result = initialize_binding(args.installation,
-                json.loads(Path(args.configuration).read_text()), deployment=selected)
+            from .provisioning import pin_formal_binding
+            reuse = os.environ.get('PERSISTENT_ATP_INTAKE_LEMMA_REUSE', 'simp-prefix')
+            if reuse != 'disabled':
+                if selected[2]['backend'] != 'accepted-gnn' or not args.configuration:
+                    raise ValueError('verified reuse requires a qualified native audit configuration')
+                initialize_binding(args.installation, json.loads(Path(args.configuration).read_text()), deployment=selected)
+            result = pin_formal_binding(args.installation, selected)
         elif args.command == 'serve-production':
             flags = Path('/proc/cpuinfo').read_text().lower().split()
             if os.uname().machine != 'x86_64' or not {'aes', 'sse2'} <= set(flags):
                 raise ValueError('production runtime requires Linux x86-64 with AES and SSE2')
-            lean = subprocess.check_output(['elan', 'which', 'lean'],
-                cwd='/opt/atp/native/mathlib', text=True).strip()
             env = {**os.environ, 'MORK_LIBRARY': '/opt/atp/native/lib/libmork_ffi.so',
-                'PERSISTENT_ATP_REUSE_LEAN': lean,
-                'PERSISTENT_ATP_REUSE_ENVIRONMENT': '/installation/reuse-environment.json'}
+                'PERSISTENT_ATP_FORMAL_BINDING': '/installation/formal-binding.json'}
+            if env.get('PERSISTENT_ATP_INTAKE_LEMMA_REUSE') != 'disabled':
+                lean = subprocess.check_output(['elan', 'which', 'lean'],
+                    cwd='/opt/atp/native/mathlib', text=True).strip()
+                env.update(PERSISTENT_ATP_REUSE_LEAN=lean,
+                    PERSISTENT_ATP_REUSE_ENVIRONMENT='/installation/reuse-environment.json')
             os.execvpe('persistent-atp-with-mork', ['persistent-atp-with-mork', 'persistent-atp-omega',
                 'serve', '--config', '/installation/receiver.json'], env)
         elif args.command == 'probe':

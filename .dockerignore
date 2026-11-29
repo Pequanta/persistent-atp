@@ -5,6 +5,7 @@
 !.dockerignore
 !compose.yaml
 !compose.full.yaml
+!compose.mcts.yaml
 !src/
 !src/**
 !schemas/
@@ -25,6 +26,8 @@
 !examples/formal_v2/
 !examples/formal_v2/**
 !fixtures/
+!fixtures/native-mcts-exhausted-summary.json
+!fixtures/native-parent-observations.json
 !fixtures/proof_probe/
 !fixtures/proof_probe/**
 !fixtures/formal_v2/

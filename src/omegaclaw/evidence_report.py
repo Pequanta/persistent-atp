@@ -46,7 +46,7 @@ def search_metadata(service, proof):
                 row['native_search'] = read_native_search(service.view, service.artifacts, run.node_id)
             snapshot = binding['snapshot']
             resolved = snapshot['resolved']
-            row.update({k: resolved.get(k) for k in ('profile', 'backend', 'profile_config_hash', 'model', 'environment_hash')})
+            row.update({k: resolved.get(k) for k in ('deployment_id', 'profile', 'backend', 'profile_config_hash', 'model', 'environment_hash')})
             row['metadata_incomplete'] = any(row.get(k) is None for k in ('profile', 'profile_config_hash', 'model', 'environment_hash'))
             row['legacy_summary_profiles'] = []
             for artifact in (snapshot.get('result') or {}).get('artifacts', []):

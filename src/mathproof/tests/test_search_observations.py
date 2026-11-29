@@ -60,3 +60,27 @@ def test_retained_parent_counts_and_context_are_observations():
 def test_conflicting_bound_observations_fail_closed(change):
     v,a=case(change)
     with pytest.raises(ValueError):read_native_search(v,a,'p1/fr-1')
+
+
+def test_retained_mcts_exhaustion_preserves_counters_without_inventing_trials():
+    fixture = json.loads((Path(__file__).resolve().parents[3] / 'fixtures/native-mcts-exhausted-summary.json').read_bytes())
+
+    def mcts(binding, summary, fields):
+        summary.clear()
+        summary.update(fixture)
+        binding['snapshot']['resolved'].update(backend='mcts-actor-critic', profile='puct')
+
+    view, artifacts = case(mcts)
+    observed = read_native_search(view, artifacts, 'p1/fr-1')
+    assert observed['outcome']['search'] == fixture['search']
+    assert observed['outcome']['timing'] == fixture['timing']
+    assert (observed['outcome']['native_nodes'], observed['outcome']['native_edges']) == (38, 35)
+    assert observed['coverage']['total'] is None and observed['examples'] == []
+    assert 'lean_errors' not in observed['outcome']
+
+    def invalid(binding, summary, fields):
+        mcts(binding, summary, fields)
+        summary['search'] = {'accepted_edges': -1}
+
+    with pytest.raises(ValueError, match='invalid MCTS search counters'):
+        read_native_search(*case(invalid), 'p1/fr-1')

@@ -19,10 +19,11 @@ from commit_gate.proposal import Proposal
 from context_compiler.contracts import FormalExecutionLimits
 from context_compiler.formal import CheckpointPolicy, PremiseAccessibility
 from context_compiler.formal_runtime import FormalLeaseCompiler, FormalRuntimeConfig
-from mathproof.formal_v2 import MANIFEST_HASH
+from mathproof.formal_v2 import MANIFEST_HASH, deployment_resolution
 from mathproof.maths_ai_http import MathsAIAPIError as FormalV2Error, MathsAIHTTPFormalATP
 from mathproof.formal_v2_admission import admit_search, admit_replay, promotion_proposal
 from mathproof.scheduler import GlobalScheduler
+from .provisioning import formal_binding
 
 
 class ReplayReconciliationRequired(FormalV2Error):
@@ -91,9 +92,11 @@ class FormalProviderConfig:
     mode: str = 'real'
     reuse_lean: str | None = None
     reuse_environment: str | None = None
+    formal_binding_path: str | None = None
 
     def checkpoint_values(self):
         values = dict(self.__dict__)
+        values.pop('formal_binding_path')  # Installation path is separate from the admitted request identity.
         if self.reuse_environment is None:
             values.pop('reuse_environment')  # Preserve admitted Init operation identities.
         return values
@@ -118,7 +121,8 @@ class FormalProviderConfig:
         url = os.environ.get('PERSISTENT_ATP_FORMAL_URL', '')
         if not url:
             raise ValueError('PERSISTENT_ATP_FORMAL_URL is required')
-        return cls(url=url, deployment_id=os.environ.get('PERSISTENT_ATP_FORMAL_DEPLOYMENT') or None,
+        return cls(url=url, formal_binding_path=os.environ.get('PERSISTENT_ATP_FORMAL_BINDING') or None,
+            deployment_id=os.environ.get('PERSISTENT_ATP_FORMAL_DEPLOYMENT') or None,
             profile=os.environ.get('PERSISTENT_ATP_FORMAL_PROFILE') or None,
             token=os.environ.get('PERSISTENT_ATP_FORMAL_TOKEN') or None,
             max_steps=int(os.environ.get('PERSISTENT_ATP_FORMAL_MAX_STEPS', '100')),
@@ -189,6 +193,9 @@ class FormalWorkflow:
         deployment = caps['deployments'].get(identity)
         if not deployment or not deployment['available'] or not deployment.get('environment_hash'):
             raise FormalV2Error('configured formal deployment is unavailable')
+        expected_backend = {'constructed': 'accepted-gnn', 'mcts-source-aware': 'mcts-actor-critic'}.get(identity)
+        if expected_backend and deployment['backend'] != expected_backend:
+            raise FormalV2Error('configured formal deployment advertises an unexpected backend')
         profile = self.config.profile
         if profile is None and identity == (caps.get('default') or {}).get('deployment_id'):
             profile = (caps.get('default') or {}).get('profile')
@@ -198,7 +205,15 @@ class FormalWorkflow:
             raise FormalV2Error('explicit formal profile is required')
         if 'source' not in deployment['inputs']:
             raise FormalV2Error('configured deployment cannot execute committed Lean source inputs')
-        return identity, profile, deployment
+        selected = (identity, profile, deployment)
+        pin = formal_binding(selected)
+        if self.config.formal_binding_path:
+            if json.loads(Path(self.config.formal_binding_path).read_bytes()) != pin:
+                raise FormalV2Error('advertised deployment differs from the pinned formal binding')
+        intake = getattr(self.service, 'intake', None)
+        if deployment['backend'] == 'mcts-actor-critic' and intake and intake.config.lemma_reuse != 'disabled':
+            raise FormalV2Error('MCTS verified lemma reuse is unqualified; select disabled')
+        return selected
 
     def ready(self):
         try:
@@ -250,6 +265,7 @@ class FormalWorkflow:
         # Never substitute a current deployment or refresh the original request.
         client = self.client()
         client.observation_deadline = deadline
+        client.expected_resolution = state.get('formal_resolution')
         client.restore_prepared(state['request'])
         if state.get('binding'):
             client.restore(state['binding'], refresh=False)
@@ -351,7 +367,9 @@ class FormalWorkflow:
             raise FormalV2Error('formalization must pin one environment before dispatch')
         environment = service.view.node(pins[0].dst_id)
         if (environment is None or environment.fields.get('environment_hash') != selected['environment_hash']
-                or environment.fields.get('provider_environment_id') != selected['environment_id']):
+                or environment.fields.get('provider_environment_id') != selected['environment_id']
+                or environment.fields.get('formal_deployment', identity) != identity
+                or environment.fields.get('formal_profile', profile) != profile):
             raise FormalV2Error('committed environment differs from configured provider deployment')
         audit_profile = self.reuse_profile(deployment=deployment)
         if audit_profile is not None:
@@ -360,6 +378,8 @@ class FormalWorkflow:
                 raise FormalV2Error('formal declaration differs from the pinned local audit environment')
         reuse = None
         if declaration.fields.get('lemma_reuse_artifact'):
+            if selected['backend'] == 'mcts-actor-critic':
+                raise FormalV2Error('MCTS parent reuse requires a qualified actual-use audit')
             from .lemma_reuse import _artifact, validate_binding
             binding_ref = declaration.fields['lemma_reuse_artifact']
             binding = json.loads(_artifact(service, binding_ref))
@@ -439,6 +459,7 @@ class FormalWorkflow:
             raise
         return {'contract_manifest': MANIFEST_HASH, 'phase': 'prepared', 'run_id': run, 'proof_id': proof, 'claim_id': claim,
             'provider_url': self.config.url, 'request': request, 'search_lease': lease.to_dict(),
+            'native_search_observations': True, 'formal_resolution': deployment_resolution(*deployment),
             **({'selected_move_id': selection['selected_move_id'], 'operation_kind': 'proof-cycle'} if selection else {}),
             'replay_steps': min(self.config.replay_steps, selected['verification']['max_steps'],
                 replay_budget['max_steps'] if replay_budget else self.config.replay_steps),
@@ -473,6 +494,11 @@ class FormalWorkflow:
             raise ContractMigrationRequired()
         if state and state['provider_url'] != self.config.url:
             raise FormalV2Error('configured provider changed during an admitted operation')
+        if state:
+            saved = state['request']
+            if (self.config.deployment_id and saved.get('deployment_id') != self.config.deployment_id
+                    or self.config.profile and saved['backend']['profile'] != self.config.profile):
+                raise FormalV2Error('configured deployment or profile changed during an admitted operation')
         if state and state.get('replay_request_budget') != replay_budget:
             raise FormalV2Error('saved replay allowance changed')
         if cancelled() and not state:
@@ -492,6 +518,7 @@ class FormalWorkflow:
                     state.get('lemma_reuse', {}).get('audit_environment')):
                 raise FormalV2Error('saved parent audit environment changed')
         run = state['run_id']
+        client.expected_resolution = state.get('formal_resolution')
         client.restore_prepared(state['request'])
         if state.get('binding'):
             client.restore(state['binding'], refresh=False)
@@ -505,6 +532,8 @@ class FormalWorkflow:
                 client.formal_search_status(run)
                 snapshot, canonical = client.cached_evidence(run)
             except FormalV2Error as exc:
+                if exc.code == 'FORMAL_DEPLOYMENT_DRIFT':
+                    raise
                 if exc.status_code is None or exc.status_code >= 500:
                     if time.time() >= state['deadline']:
                         raise
@@ -522,6 +551,8 @@ class FormalWorkflow:
                     client.formal_search_start(state['request'])  # Same idempotent start only.
                     snapshot, canonical = client.cached_evidence(run)
                 except FormalV2Error as start_error:
+                    if start_error.code == 'FORMAL_DEPLOYMENT_DRIFT':
+                        raise
                     if (start_error.status_code is None or start_error.status_code >= 500) and time.time() < state['deadline']:
                         time.sleep(self.config.poll_seconds)
                         continue  # Reconcile by GET before any further POST.

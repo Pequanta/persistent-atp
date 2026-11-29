@@ -1,5 +1,11 @@
 # Build native-assets and the application images with scripts/build-containers.sh first.
 name: persistent-atp-full
+x-formal-settings: &formal-settings
+  PERSISTENT_ATP_FORMAL_URL: ${PERSISTENT_ATP_FORMAL_URL:-http://provider:8000}
+  PERSISTENT_ATP_FORMAL_DEPLOYMENT: ${PERSISTENT_ATP_FORMAL_DEPLOYMENT:-constructed}
+  PERSISTENT_ATP_FORMAL_PROFILE: ${PERSISTENT_ATP_FORMAL_PROFILE:-constructed-best-first-v1}
+  PERSISTENT_ATP_FORMAL_TOKEN: ${PERSISTENT_ATP_FORMAL_TOKEN:-}
+  PERSISTENT_ATP_INTAKE_LEMMA_REUSE: ${PERSISTENT_ATP_INTAKE_LEMMA_REUSE:-simp-prefix}
 services:
   postgres:
     image: postgres@sha256:3950ad7c3148ca2175ef1b6c36c9efbf78957ae8fbe8b3a5d7c35af50500382f
@@ -64,6 +70,7 @@ services:
   binding-init:
     image: persistent-atp/provider:local
     command: [binding]
+    environment: *formal-settings
     depends_on:
       provider: {condition: service_healthy}
     volumes: [installation:/installation]
@@ -80,13 +87,10 @@ services:
       PGUSER: atp
       PGPASSWORD: ${PERSISTENT_ATP_DB_PASSWORD}
       PGDATABASE: artifacts
-      PERSISTENT_ATP_FORMAL_URL: http://provider:8000
-      PERSISTENT_ATP_FORMAL_DEPLOYMENT: constructed
-      PERSISTENT_ATP_FORMAL_PROFILE: constructed-best-first-v1
+      <<: *formal-settings
       PERSISTENT_ATP_INTAKE_PROVIDER: ${PERSISTENT_ATP_INTAKE_PROVIDER:-}
       PERSISTENT_ATP_INTAKE_TOOLCHAIN: leanprover/lean4:v4.10.0-rc1
       PERSISTENT_ATP_INTAKE_IMPORTS: Init,Mathlib
-      PERSISTENT_ATP_INTAKE_LEMMA_REUSE: simp-prefix
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-flash}
       ASIONE_API_KEY: ${ASIONE_API_KEY:-}
