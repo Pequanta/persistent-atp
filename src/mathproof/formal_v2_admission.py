@@ -6,11 +6,12 @@ and live lease/fencing authority remain the gate's final atomic decision.
 """
 
 import copy
+import re
 
 from commit_gate.canon import canonical_json, content_hash
 from commit_gate.ops import AddEdge, RemoveEdge, SetField, UpsertNode
 from commit_gate.proposal import Proposal
-from .formal_v2 import _json
+from .formal_v2 import _json, address
 from .formal_run import formal_run_ops
 from .maths_ai_http import MathsAIAPIError as FormalV2Error
 
@@ -50,6 +51,44 @@ def _get(artifacts, key):
 
 def _edge(proof, relation, src, dst, **fields):
     return AddEdge(relation, src, dst, _id(proof, "e", relation, src, dst), fields)
+
+
+def environment_evidence_ref(result, read):
+    if result['backend']['name'] != 'mcts-actor-critic':
+        return None
+    refs = [item['sha256'] for item in result['artifacts'] if item['role'] == 'search-summary']
+    if not refs:
+        return None
+    if len(refs) != 1:
+        raise FormalV2Error('ambiguous MCTS search summary')
+    summary = _json(read(refs[0]))
+    if 'environment_evidence_hash' not in summary:
+        return None
+    ref = summary['environment_evidence_hash']
+    if not isinstance(ref, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', ref):
+        raise FormalV2Error('invalid MCTS environment evidence reference')
+    return ref
+
+
+def _retain_environment(client, artifacts, ref, request):
+    raw = client.get_artifact(ref)
+    if address(raw) != ref:
+        raise FormalV2Error('environment evidence digest mismatch')
+    evidence = _json(raw)
+    manifest = evidence.get('manifest')
+    identity = {'environment_id': request['environment_id'], 'manifest': manifest}
+    if (evidence.get('format') != 'maths-ai-mcts-environment-evidence-v1'
+            or not isinstance(manifest, dict) or evidence.get('environment_id') != request['environment_id']
+            or evidence.get('environment_hash') != request['environment_hash']
+            or content_hash(identity) != request['environment_hash']):
+        raise FormalV2Error('environment evidence differs from the admitted environment')
+    for name, field in [('lean-toolchain', 'lean_toolchain_sha256'), ('lake-manifest.json', 'lake_manifest_sha256')]:
+        item = (evidence.get('inputs') or {}).get(name)
+        if (not isinstance(item, dict) or not isinstance(item.get('text'), str)
+                or address(item['text'].encode()) != item.get('sha256')
+                or item['sha256'][7:] != manifest.get(field)):
+            raise FormalV2Error('environment evidence input differs from its manifest')
+    return _put(artifacts, raw)
 
 
 def _environment(view, declaration, expected):
@@ -124,6 +163,9 @@ def search_proposal(client, run_id, lease, view, artifacts):
               "request_digest": snapshot["request_digest"], "provider_binding_artifact": binding_hash,
               "provider_result_artifact": result_hash, "provider_attempt": snapshot["attempts"],
               "input_artifact_hash": result["input_artifact_hash"], "source_artifact_hash": result["source_artifact_hash"]}
+    ref = environment_evidence_ref(result, artifacts.get)
+    if ref is not None:
+        pinned['environment_evidence_artifact'] = _retain_environment(client, artifacts, ref, request)
     if any(run.fields.get(key) != pinned[key] for key in ("actor", "environment_hash")):
         raise FormalV2Error("run must be prepared with its producing actor and pinned environment before dispatch")
     if any(run.fields.get(key) not in (None, value) for key, value in pinned.items()):

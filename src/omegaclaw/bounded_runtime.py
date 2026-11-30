@@ -62,6 +62,8 @@ class BoundedRefinementWorkflow:
             raise BoundedBlocked('original model response delivery is uncertain')
         state=self.service.jobs.formal_state(child)
         if not state:return 0,0  # A prepared formal request is always saved before provider dispatch.
+        if state.get('phase') == 'search-refused' and state.get('delivery_possible') is False and not state.get('binding'):
+            return 0,0
         result=(state.get('binding',{}).get('snapshot') or {}).get('result')
         if result is None:raise BoundedBlocked('original child search is unsettled')
         accounting=outcome.get('budget') or {}
@@ -82,7 +84,8 @@ class BoundedRefinementWorkflow:
         for row in service.jobs.conn.execute('SELECT * FROM operations'):
             if row['operation_id']==task:continue
             formal=json.loads(row['formal_json']) if row['formal_json'] else {}
-            if formal.get('proof_id')==proof and formal.get('phase')!='completed':
+            refused = formal.get('phase') == 'search-refused' and formal.get('delivery_possible') is False and not formal.get('binding')
+            if formal.get('proof_id')==proof and formal.get('phase')!='completed' and not refused:
                 if formal.get('phase')=='replay-started' and 'receipt' not in formal:
                     raise BoundedBlocked('earlier replay requires receipt reconciliation')
                 result=(formal.get('binding',{}).get('snapshot') or {}).get('result') or {}
@@ -151,8 +154,9 @@ class BoundedRefinementWorkflow:
                             previous_declaration_id=refinement['request']['previous_declaration_id'])
                         refinement.update(phase='completed',outcome=outcome)
                         service.jobs.save_refinement(child,refinement)
+            failed = outcome.get('lifecycle') == 'failed' or outcome.get('error_code') in SETTLEMENT_CODES
             with service.lock:service.jobs.update(child,{**outcome,
-                'phase':'failed' if outcome.get('error_code') in SETTLEMENT_CODES else 'finished','operation_id':child})
+                'phase':'failed' if failed else 'finished','operation_id':child})
         with service.lock:
             self.validate_history(task)
             used_search,used_replay=self._cost(child,row,outcome)

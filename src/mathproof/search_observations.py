@@ -4,14 +4,51 @@ from copy import deepcopy
 import hashlib
 import json
 import math
+import re
 
-from commit_gate.canon import content_hash
+from commit_gate.canon import canonical_json, content_hash
 from .formal_v2 import without_nulls
 
 FORMAT = 'persistent-atp-native-observations-v1'
 
 
-def _mcts_observations(summary, identity, result, budget):
+def _mcts_trials(block, max_examples):
+    if (not isinstance(block, dict) or block.get('format') != 'maths-ai-mcts-trial-observations-v1'
+            or len(canonical_json(block)) > 32768):
+        raise ValueError('invalid MCTS trial observation block')
+    coverage, rows = block.get('coverage'), block.get('examples')
+    if not isinstance(coverage, dict) or not isinstance(rows, list) or len(rows) > 16:
+        raise ValueError('invalid MCTS trial sample')
+    issued, capture = coverage.get('issued_total'), coverage.get('capture')
+    if (capture not in {'complete', 'partial', 'unavailable'}
+            or type(coverage.get('included')) is not int or coverage['included'] != len(rows)
+            or (capture == 'unavailable' and (rows or issued is not None))
+            or (issued is None and capture == 'complete')
+            or (issued is not None and (type(issued) is not int or issued < len(rows)))
+            or coverage.get('omitted') != (None if issued is None else issued - len(rows))):
+        raise ValueError('inconsistent MCTS trial coverage')
+    previous = 0
+    representatives = {}
+    for row in rows:
+        ordinal = row.get('ordinal') if isinstance(row, dict) else None
+        if (type(ordinal) is not int or ordinal <= previous or (issued is not None and ordinal > issued)
+                or row.get('outcome') not in {'accepted', 'rejected', 'resource-failure', 'interrupted', 'unknown'}
+                or not isinstance(row.get('command'), str) or type(row.get('command_clipped')) is not bool
+                or not re.fullmatch(r'sha256:[0-9a-f]{64}', str(row.get('command_sha256')))):
+            raise ValueError('invalid MCTS trial example')
+        if not row['command_clipped'] and 'sha256:' + hashlib.sha256(row['command'].encode()).hexdigest() != row['command_sha256']:
+            raise ValueError('MCTS command differs from the recorded digest')
+        previous = ordinal
+        representatives.setdefault(row['outcome'], ordinal)
+    # Preserve distinct outcome types when the packet accepts fewer examples than the provider.
+    ranked = sorted(rows, key=lambda row: (row['ordinal'] != representatives[row['outcome']], row['ordinal']))
+    examples = [{**row, 'trial': row['ordinal']} for row in sorted(ranked[:max_examples], key=lambda row: row['ordinal'])]
+    return examples, {'provider_coverage': deepcopy(coverage), 'selection': block.get('selection'),
+        'capture': capture, 'total': issued if capture == 'complete' else None, 'included': len(examples),
+        'omitted_by_example_limit': len(rows) - len(examples)}
+
+
+def _mcts_observations(summary, identity, result, budget, *, max_examples=6):
     """MCTS record_view contains aggregate telemetry and may omit individual metrics."""
     if not isinstance(summary.get('outcome'), str) or 'report' in summary:
         raise ValueError('expected an MCTS search summary')
@@ -31,8 +68,10 @@ def _mcts_observations(summary, identity, result, budget):
                     for value in counters.values()):
                 raise ValueError(f'invalid MCTS {key} counters')
             outcome[key] = counters
-    return {**identity, 'backend': 'mcts-actor-critic', 'outcome': outcome, 'examples': [],
-        'coverage': {'included': 0, 'total': None, 'reason': 'individual-tactic-outcomes-unavailable'}}
+    examples, coverage = [], {'included': 0, 'total': None, 'reason': 'individual-tactic-outcomes-unavailable'}
+    if summary.get('trial_observations') is not None:
+        examples, coverage = _mcts_trials(summary['trial_observations'], max_examples)
+    return {**identity, 'backend': 'mcts-actor-critic', 'outcome': outcome, 'examples': examples, 'coverage': coverage}
 
 
 def read_native_search(view, artifacts, run_id, *, max_examples=6):
@@ -90,7 +129,11 @@ def read_native_search(view, artifacts, run_id, *, max_examples=6):
         for field, value in [('run_id',run_id), ('attempt',snapshot['attempts']), ('attempts',snapshot['attempts'])]:
             if field in owner and owner[field] != value: raise ValueError('native summary redundant identity differs')
     if backend == 'mcts-actor-critic':
-        return _mcts_observations(summary, identity, result, snapshot['budget'])
+        if run.fields.get('environment_evidence_artifact') is not None:
+            if summary.get('environment_evidence_hash') != run.fields['environment_evidence_artifact']:
+                raise ValueError('environment evidence differs from committed search summary')
+            identity['environment_evidence_artifact'] = run.fields['environment_evidence_artifact']
+        return _mcts_observations(summary, identity, result, snapshot['budget'], max_examples=max_examples)
     if report.get('action_profile', profile) != profile: raise ValueError('native summary executed profile differs')
     trials, nodes = report.get('trials'), report.get('nodes')
     if not isinstance(trials, list) or not isinstance(nodes, list):

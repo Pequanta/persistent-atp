@@ -1128,3 +1128,101 @@ def test_provider_io_does_not_hold_service_lock(provider, tmp_path, monkeypatch)
     finally:
         receiver.close()
         service.close()
+
+
+@pytest.mark.parametrize('delivery', ['fresh', 'possible', 'legacy'])
+def test_identity_refusal_settles_only_proven_undelivered_search(provider, tmp_path, monkeypatch, delivery):
+    deployment, _, calls, *_ = provider
+    service, receiver = configured(tmp_path / 'receiver', deployment)
+    original_save = FormalWorkflow._save
+
+    def save(workflow, operation, state):
+        if state['phase'] == 'prepared' and delivery != 'fresh':
+            if delivery == 'legacy':
+                state.pop('delivery_possible', None)
+            else:
+                state['delivery_possible'] = True
+        original_save(workflow, operation, state)
+
+    def refuse(client, request):
+        raise FormalV2Error('selected checkpoint changed', code='FORMAL_DEPLOYMENT_DRIFT')
+
+    monkeypatch.setattr(FormalWorkflow, '_save', save)
+    monkeypatch.setattr(MathsAIHTTPFormalATP, '_prepare', refuse)
+
+    async def scenario():
+        client = AsyncClient(LocalReceiverAdapter(receiver))
+        req = client.prepare(FormalSearch('p1', 'p1/c-1', Budget(2, 3000)), workspace_id='reference', request_id='drift')
+        handle = await client.submit(req)
+        result = await handle.wait(timeout=10, poll_interval=.02)
+        assert result.lifecycle == 'failed'
+        assert result.result['error_code'] == 'FORMAL_DEPLOYMENT_DRIFT'
+        assert not [path for method, path in calls if method in {'POST', 'PUT'}]
+        leases = service.store.active_leases('p1')
+        if delivery != 'fresh':
+            assert result.result['execution_settled'] is None and leases
+            return
+        assert result.result['execution_settled'] is True and not leases
+        assert result.result['settlement_evidence']['operation_ref'] == handle.ref.to_dict()
+        assert service.view.node(result.result['run_id']).fields['status'] == 'environment-error'
+        assert 'p1/fd-1' in {c.move_id for c in GlobalScheduler(service.view, service.store).build_frontier('p1')}
+        job = service.jobs.conn.execute("SELECT operation_id FROM operations WHERE request_id='drift'").fetchone()[0]
+        from omegaclaw.bounded_runtime import BoundedRefinementWorkflow
+        accounting = BoundedRefinementWorkflow(service)
+        assert accounting._cost(job, {'search_cap': 2, 'replay_cap': 1}, result.result) == (0, 0)
+        accounting._require_quiescent('next-task', 'p1')
+        previous = len(calls)
+        again = service.formal.run(job, 'p1', 'p1/c-1', {'max_steps':2, 'wall_clock_ms':3000})
+        assert again['error_code'] == 'FORMAL_DEPLOYMENT_DRIFT'
+        assert again['execution_settled'] and len(calls) == previous
+    try:
+        asyncio.run(scenario())
+    finally:
+        receiver.close()
+        service.close()
+
+
+@pytest.mark.parametrize('interrupt_at', ['before-prepared-save', 'after-refusal-save'])
+def test_restart_settles_original_undelivered_lease(provider, tmp_path, monkeypatch, interrupt_at):
+    deployment, _, calls, *_ = provider
+    root = tmp_path / 'receiver'
+    service, receiver = configured(root, deployment)
+    budget = {'max_steps': 2, 'wall_clock_ms': 3000}
+    job, _ = service.jobs.submit({'request_id': 'restart-refusal', 'workspace': 'reference',
+        'operation': 'formal-search', 'arguments': {'proof': 'p1', 'claim': 'p1/c-1', 'budget': budget}})
+    operation = job['operation_id']
+    original_save = service.formal._save
+
+    def save(op, state):
+        if interrupt_at == 'before-prepared-save' and state['phase'] == 'prepared':
+            raise SystemExit
+        original_save(op, state)
+        if interrupt_at == 'after-refusal-save' and state['phase'] == 'search-refused':
+            raise SystemExit
+
+    def refuse(*args):
+        raise FormalV2Error('selected checkpoint unavailable', code='MCTS_IDENTITY_UNAVAILABLE')
+
+    monkeypatch.setattr(service.formal, '_save', save)
+    monkeypatch.setattr(MathsAIHTTPFormalATP, '_prepare', refuse)
+    try:
+        with pytest.raises(SystemExit):
+            service.formal.run(operation, 'p1', 'p1/c-1', budget)
+        assert service.store.active_leases('p1')
+    finally:
+        receiver.close()
+        service.close()
+
+    service, receiver = configured(root, deployment)
+    monkeypatch.setattr(service.formal, 'deployment', refuse)
+    try:
+        previous = len(calls)
+        result = service.formal.run(operation, 'p1', 'p1/c-1', budget)
+        assert result['execution_settled'] and result['error_code'] == 'MCTS_IDENTITY_UNAVAILABLE'
+        assert not service.store.active_leases('p1')
+        assert service.view.node(result['run_id']).fields['search_dispatched'] is False
+        assert len(calls) == previous
+        assert not [path for method, path in calls if method in {'POST', 'PUT'}]
+    finally:
+        receiver.close()
+        service.close()

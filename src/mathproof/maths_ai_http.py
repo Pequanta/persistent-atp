@@ -104,6 +104,11 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             raise MathsAIAPIError('provider returned invalid JSON') from exc
         if not isinstance(body, dict):
             raise MathsAIAPIError("provider response must be a JSON object")
+        if status == 503 and path == '/ready':
+            workers = body.get('backends')
+            if (body.get('ready') is not False or not isinstance(workers, dict)
+                    or not any(isinstance(row, dict) and row.get('ready') is False for row in workers.values())):
+                raise MathsAIAPIError("provider returned an unstructured readiness failure", status_code=503)
         return body
 
     def _call(self, method, path, payload=None, *, expected_statuses=frozenset({200})):
@@ -123,15 +128,17 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
         if not isinstance(advertised, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', advertised):
             raise MathsAIAPIError('MCTS deployment lacks a valid checkpoint digest', code='MCTS_IDENTITY_UNAVAILABLE')
         try:
-            ready = self._call('GET', '/ready')
+            ready = self._call('GET', '/ready', expected_statuses={200, 503})
         except MathsAIAPIError as error:
             raise MathsAIAPIError('MCTS readiness could not be verified', code='MCTS_IDENTITY_UNAVAILABLE') from error
         provenance = ready.get('provenance')
         digest = provenance.get('checkpoint_sha256') if isinstance(provenance, dict) else None
-        backends = ready.get('backends', {})
-        mcts = backends.get('mcts-actor-critic', {}) if isinstance(backends, dict) else None
-        if (ready.get('ready') is not True or not isinstance(mcts, dict)
-                or mcts.get('ready', True) is not True or not isinstance(digest, str)):
+        available = ready.get('ready')
+        if 'backends' in ready:
+            table = ready['backends']
+            worker = table.get('mcts-actor-critic') if isinstance(table, dict) else None
+            available = isinstance(available, bool) and isinstance(worker, dict) and worker.get('ready') is True
+        if available is not True or not isinstance(digest, str):
             raise MathsAIAPIError('MCTS worker is unready or lacks checkpoint provenance', code='MCTS_IDENTITY_UNAVAILABLE')
         digest = digest.lower().removeprefix('sha256:')
         if not re.fullmatch(r'[0-9a-f]{64}', digest):
@@ -212,7 +219,7 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
         deployment_id = request.get("deployment_id") or default.get("deployment_id")
         deployment = cap["deployments"].get(deployment_id)
         if not deployment or not deployment.get("available"):
-            raise MathsAIAPIError("selected deployment is unavailable")
+            raise MathsAIAPIError("selected deployment is unavailable", code="FORMAL_DEPLOYMENT_UNAVAILABLE")
         backend = request.get("backend")
         if backend is None:
             profile = default.get("profile") if deployment_id == default.get("deployment_id") else None
@@ -459,13 +466,15 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
         self._latest[request["run_id"]] = deepcopy(result)
         return result
 
-    def formal_search_start(self, request):
+    def formal_search_start(self, request, *, before_delivery=None):
         request, deployment = self._prepare(request)
         run_id = request["run_id"]
         if run_id in self._requests and without_nulls(self._requests[run_id]) != without_nulls(request):
             raise MathsAIAPIError("run_id already belongs to a different request")
         if request["input"]["kind"] == "source":
             self.upload_artifact(request["input"]["artifact_hash"])
+        if before_delivery is not None:
+            before_delivery()
         try:
             admission = self._call("POST", "/formal-search/start", request,
                                    expected_statuses=frozenset({200, 202}))

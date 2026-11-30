@@ -6,7 +6,7 @@ import json
 from commit_gate.canon import content_hash
 
 from .contracts import ContractError, validate_request
-from .frameworks.settlement import PUBLIC_FORMAT, REJECTION_CODE
+from .frameworks.settlement import FORMAL_REFUSAL_CODES, PUBLIC_FORMAT, REJECTION_CODE
 
 STALE_CODE = 'RESEARCH_STALE_AUTHORITY'
 SETTLEMENT_CODES = {REJECTION_CODE, STALE_CODE}
@@ -159,10 +159,20 @@ def bounded_evidence(service, operation):
 
 def verified_local_settlement(service, operation, outcome):
     """Only receiver-owned records, not exception names/model flags, qualify."""
-    if not isinstance(outcome, dict) or outcome.get('error_code') not in SETTLEMENT_CODES:
+    if not isinstance(outcome, dict) or outcome.get('error_code') not in SETTLEMENT_CODES | FORMAL_REFUSAL_CODES:
         return None
     try:
         job = _job(service, operation)
+        if outcome.get('error_code') in FORMAL_REFUSAL_CODES:
+            formal = service.jobs.formal_state(operation)
+            if (job['operation'] in {'formal-search', 'proof-cycle', 'proof-cycle-selected', 'parent-refine'}
+                    and formal.get('phase') == 'search-refused' and formal.get('delivery_possible') is False
+                    and not formal.get('binding') and formal['refusal_code'] == outcome['error_code']
+                    and formal['proof_id'] == outcome.get('proof_id') and formal['run_id'] == outcome.get('run_id')):
+                return {'format': 'persistent-atp-formal-refusal-v1', 'service_operation_id': operation,
+                    'request_body_hash': 'sha256:' + job['body_hash'], 'proof_id': formal['proof_id'],
+                    'run_id': formal['run_id'], 'error_code': formal['refusal_code'], 'execution_settled': True}
+            return None
         if job['operation'] == 'lemma-bridge':
             evidence = local_research_outcome(service, operation)['settlement_evidence']
             if evidence.get('execution_settled') is not True: return None

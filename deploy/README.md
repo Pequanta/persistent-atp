@@ -257,8 +257,13 @@ after preflight.
 Initialization persists the advertised backend, environment hash, model and
 profile configuration in `formal-binding.json`. A changed pin requires a fresh
 installation. GNN reuse retains its native environment validation. MCTS search
-and obstruction research are available with reuse disabled. Its search summaries
-contain aggregate counters, and per-tactic observations are unavailable.
+and obstruction research are available with reuse disabled. Qualified providers
+also supply sampled Lean trials and a content-addressed environment manifest.
+Research packets record provider sampling and receiver truncation separately.
+Exports retain the environment evidence for offline checks. Older providers
+can supply aggregate counters alone. Set `ATP_TEST_MCTS_REQUIRE_EVIDENCE=1`
+in the acceptance process to require both trial observations and retrievable
+environment evidence when qualifying a patched provider.
 
 To exercise the managed exhaustion gate against two running providers:
 

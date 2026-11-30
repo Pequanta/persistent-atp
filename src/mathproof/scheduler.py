@@ -566,7 +566,10 @@ class GlobalScheduler:
             ) in (DeclarationStatus.ALIGNED.value, DeclarationStatus.SEARCHING.value):
                 # An existing run, not its declaration, is the continuation target.
                 if record.fields.get("status") != DeclarationStatus.ALIGNED.value or any(
-                    nodes.get(edge.src_id) is not None and nodes[edge.src_id].label == "FormalRun"
+                    (run := nodes.get(edge.src_id)) is not None and run.label == "FormalRun"
+                    and not (run.fields.get("status") == "environment-error"
+                             and run.fields.get("search_dispatched") is False
+                             and not run.fields.get("provider_binding_artifact"))
                     for edge in view.edges_to(node_id, "SEARCHES")
                 ):
                     continue

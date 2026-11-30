@@ -14,16 +14,17 @@ from types import SimpleNamespace
 from pathlib import Path
 
 from commit_gate.canon import canonical_json, content_hash
-from commit_gate.ops import AddEdge, UpsertNode
+from commit_gate.ops import AddEdge, SetField, UpsertNode
 from commit_gate.proposal import Proposal
 from context_compiler.contracts import FormalExecutionLimits
 from context_compiler.formal import CheckpointPolicy, ModelBundle, PremiseAccessibility
 from context_compiler.formal_runtime import FormalLeaseCompiler, FormalRuntimeConfig
 from mathproof.formal_v2 import MANIFEST_HASH, deployment_resolution
 from mathproof.maths_ai_http import MathsAIAPIError as FormalV2Error, MathsAIHTTPFormalATP
-from mathproof.formal_v2_admission import admit_search, admit_replay, promotion_proposal
+from mathproof.formal_v2_admission import admit_search, admit_replay, environment_evidence_ref, promotion_proposal
 from mathproof.scheduler import GlobalScheduler
 from .provisioning import formal_binding
+from .frameworks.settlement import FORMAL_REFUSAL_CODES
 
 
 class ReplayReconciliationRequired(FormalV2Error):
@@ -155,6 +156,17 @@ class _Evidence:
     def get_artifact(self, address):
         return self.artifacts[address]
 
+    @classmethod
+    def for_search(cls, client, binding, canonical, artifacts):
+        result = binding['snapshot']['result']
+        addresses = {item['sha256'] for item in result['artifacts']}
+        addresses.update(result[k] for k in ('input_artifact_hash', 'source_artifact_hash') if result.get(k))
+        blobs = {key: artifacts.get(key) for key in addresses}
+        ref = environment_evidence_ref(result, blobs.__getitem__)
+        if ref is not None:
+            blobs[ref] = client.get_artifact(ref)
+        return cls(binding, canonical, blobs)
+
     def restore(self, binding):
         if binding != self.value:
             raise FormalV2Error('persisted search binding changed')
@@ -192,7 +204,7 @@ class FormalWorkflow:
         identity = self.config.deployment_id or (caps.get('default') or {}).get('deployment_id')
         deployment = caps['deployments'].get(identity)
         if not deployment or not deployment['available'] or not deployment.get('environment_hash'):
-            raise FormalV2Error('configured formal deployment is unavailable')
+            raise FormalV2Error('configured formal deployment is unavailable', code='FORMAL_DEPLOYMENT_UNAVAILABLE')
         expected_backend = {'constructed': 'accepted-gnn', 'mcts-source-aware': 'mcts-actor-critic'}.get(identity)
         if expected_backend and deployment['backend'] != expected_backend:
             raise FormalV2Error('configured formal deployment advertises an unexpected backend')
@@ -211,7 +223,7 @@ class FormalWorkflow:
         pin = formal_binding(selected)
         if self.config.formal_binding_path:
             if json.loads(Path(self.config.formal_binding_path).read_bytes()) != pin:
-                raise FormalV2Error('advertised deployment differs from the pinned formal binding')
+                raise FormalV2Error('advertised deployment differs from the pinned formal binding', code='FORMAL_DEPLOYMENT_DRIFT')
         intake = getattr(self.service, 'intake', None)
         if deployment['backend'] == 'mcts-actor-critic' and intake and intake.config.lemma_reuse != 'disabled':
             raise FormalV2Error('MCTS verified lemma reuse is unqualified; select disabled')
@@ -304,9 +316,7 @@ class FormalWorkflow:
             raise ReplayReconciliationRequired('provider reports replay activity without retrievable full receipts')
         binding = client.binding(state['run_id'])
         result = snapshot['result']
-        addresses = {item['sha256'] for item in result['artifacts']}
-        addresses.update(result[key] for key in ('input_artifact_hash', 'source_artifact_hash') if result.get(key))
-        evidence = _Evidence(binding, canonical, {key: _Artifacts(service).get(key) for key in addresses})
+        evidence = _Evidence.for_search(client, binding, canonical, _Artifacts(service))
         with service.lock:
             if deadline is not None and time.time() >= deadline:
                 raise FormalV2Error('search reconciliation observation deadline elapsed')
@@ -489,7 +499,7 @@ class FormalWorkflow:
             raise
         return {'contract_manifest': MANIFEST_HASH, 'phase': 'prepared', 'run_id': run, 'proof_id': proof, 'claim_id': claim,
             'provider_url': self.config.url, 'request': request, 'search_lease': lease.to_dict(),
-            'native_search_observations': True, 'formal_resolution': deployment_resolution(*deployment),
+            'delivery_possible': False, 'native_search_observations': True, 'formal_resolution': deployment_resolution(*deployment),
             **({'selected_move_id': selection['selected_move_id'], 'operation_kind': 'proof-cycle'} if selection else {}),
             'replay_steps': min(self.config.replay_steps, selected['verification']['max_steps'],
                 replay_budget['max_steps'] if replay_budget else self.config.replay_steps),
@@ -508,20 +518,58 @@ class FormalWorkflow:
 
     def run(self, operation, proof, claim, budget, cancelled=lambda: False, expected_revision=None, on_progress=None,
             *, selection=None, replay_budget=None):
-        with self.service.lock:
-            self._callbacks[operation] = on_progress
-        try:
-            return self._run(operation, proof, claim, budget, cancelled, expected_revision,
-                selection=selection, replay_budget=replay_budget)
-        finally:
+        # A duplicate executor must observe the durable delivery marker before it
+        # can declare a refusal. A process exit releases the lock for recovery.
+        import fcntl
+        directory = self.service.root / 'formal-executors'
+        directory.mkdir(exist_ok=True)
+        with (directory / content_hash(operation)[7:]).open('a+b') as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             with self.service.lock:
-                self._callbacks.pop(operation, None)
+                self._callbacks[operation] = on_progress
+            try:
+                return self._run(operation, proof, claim, budget, cancelled, expected_revision,
+                    selection=selection, replay_budget=replay_budget)
+            finally:
+                with self.service.lock:
+                    self._callbacks.pop(operation, None)
+
+    def _settle_refusal(self, operation, state, code):
+        service = self.service
+        if state.get('delivery_possible') is not False or state.get('binding') or code not in FORMAL_REFUSAL_CODES:
+            raise FormalV2Error('original dispatch requires reconciliation')
+        with service.lock:
+            state.update(phase='search-refused', refusal_code=code)
+            self._save(operation, state)  # Recover the same refusal even if the worker stops before lease release.
+            saved = state.get('search_lease')
+            if saved:
+                lease = SimpleNamespace(**saved)
+                node = service.view.node(state['run_id'])
+                if (node and node.fields.get('status') == 'searching'
+                        and service.store.head(state['proof_id'])[0] == lease.base_revision
+                        and any(row.lease_id == lease.lease_id and row.fencing_token == lease.fencing_token
+                                for row in service.store.active_leases(state['proof_id']))):
+                    self._accepted(service.gate.commit(Proposal(state['proof_id'], lease.actor, lease.worker_class,
+                        ops=(SetField('FormalRun', node.node_id, 'status', 'environment-error', prior='searching'),
+                             SetField('FormalRun', node.node_id, 'search_dispatched', False, prior=None)),
+                        base_revision=lease.base_revision, lease_id=lease.lease_id, fencing_token=lease.fencing_token,
+                        selected_move_id=lease.selected_move_id)))
+                    service.catch_up(state['proof_id'])
+                self._release(lease)
+            if state.get('selection_lease'):
+                self._release(SimpleNamespace(**state['selection_lease']))
+            return {**self._report(state, lifecycle='failed'), 'error_code': code, 'execution_settled': True,
+                'summary': 'Formal search was refused before provider dispatch.'}
 
     def _run(self, operation, proof, claim, budget, cancelled, expected_revision, *, selection=None, replay_budget=None):
         service, client = self.service, self.client()
         state = self._load(operation)
         if state and state.get('contract_manifest') != MANIFEST_HASH:
             raise ContractMigrationRequired()
+        if state and state.get('phase') == 'search-refused':
+            if state['proof_id'] != proof or state['claim_id'] != claim:
+                raise FormalV2Error('saved refusal belongs to another proof or claim')
+            return self._settle_refusal(operation, state, state['refusal_code'])
         if state and state['provider_url'] != self.config.url:
             raise FormalV2Error('configured provider changed during an admitted operation')
         if state:
@@ -534,7 +582,30 @@ class FormalWorkflow:
         if cancelled() and not state:
             return {'proof_id': proof, 'lifecycle': 'cancelled', 'component_mode': 'formal-v2-' + self.config.mode}
         if not state:
-            deployment = self.deployment(client)
+            try:
+                deployment = self.deployment(client)
+            except FormalV2Error as error:
+                if error.code not in FORMAL_REFUSAL_CODES:
+                    raise
+                refusal = {'proof_id': proof, 'claim_id': claim, 'run_id': None, 'contract_manifest': MANIFEST_HASH,
+                    'delivery_possible': False, 'provider_url': self.config.url,
+                    'selection_lease': selection['selection_lease'] if selection else None}
+                # Startup may have stopped after leasing the graph run but before
+                # saving the prepared request. Only recover this operation's lease.
+                with service.lock:
+                    run = f'{proof}/fr-{int(content_hash(operation)[7:], 16)}'
+                    seeded = service.view.node(run)
+                    if seeded:
+                        if (seeded.fields.get('operation_id') != operation or seeded.fields.get('actor') != 'omega-formal-atp'
+                                or seeded.fields.get('provider_binding_artifact')):
+                            raise FormalV2Error('existing formal run requires reconciliation') from error
+                        refusal['run_id'] = run
+                        for lease in service.store.active_leases(proof):
+                            if (lease.selected_move_id == run and lease.actor == 'omega-formal-atp'
+                                    and lease.worker_class == 'formal-atp'):
+                                refusal['search_lease'] = lease.to_dict()
+                                break
+                    return self._settle_refusal(operation, refusal, error.code)
             with service.lock:
                 if expected_revision is not None and service.store.head(proof)[0] != expected_revision:
                     raise FormalV2Error('proof changed before formal dispatch; reconsider the original intent')
@@ -552,6 +623,10 @@ class FormalWorkflow:
         client.restore_prepared(state['request'])
         if state.get('binding'):
             client.restore(state['binding'], refresh=False)
+        def before_delivery():
+            if state.get('delivery_possible') is False:
+                state['delivery_possible'] = True
+                self._save(operation, state)
         while True:
             with service.lock:
                 imported = service.view.node(run)
@@ -578,10 +653,12 @@ class FormalWorkflow:
                 try:
                     # The consolidated adapter uploads the exact durable source
                     # before sending this original idempotent request.
-                    client.formal_search_start(state['request'])  # Same idempotent start only.
+                    client.formal_search_start(state['request'], before_delivery=before_delivery)
                     snapshot, canonical = client.cached_evidence(run)
                 except FormalV2Error as start_error:
-                    if start_error.code in {'FORMAL_DEPLOYMENT_DRIFT', 'MCTS_IDENTITY_UNAVAILABLE'}:
+                    if start_error.code in FORMAL_REFUSAL_CODES:
+                        if state.get('delivery_possible') is False and not state.get('binding'):
+                            return self._settle_refusal(operation, state, start_error.code)
                         raise
                     if (start_error.status_code is None or start_error.status_code >= 500) and time.time() < state['deadline']:
                         time.sleep(self.config.poll_seconds)
@@ -602,9 +679,7 @@ class FormalWorkflow:
                 self._save(operation, state)
             if snapshot.get('result') is not None:
                 result = snapshot['result']
-                addresses = {item['sha256'] for item in result['artifacts']}
-                addresses.update(value for key, value in result.items() if key in {'input_artifact_hash', 'source_artifact_hash'} and value)
-                evidence = _Evidence(client.binding(run), canonical, {key: _Artifacts(service).get(key) for key in addresses})
+                evidence = _Evidence.for_search(client, client.binding(run), canonical, _Artifacts(service))
                 with service.lock:
                     self._accepted(admit_search(evidence, run, SimpleNamespace(**state['search_lease']), service.gate, service.artifacts))
                     service.catch_up(proof)

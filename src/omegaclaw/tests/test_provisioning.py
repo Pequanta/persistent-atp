@@ -75,7 +75,7 @@ def test_external_search_binding_drift_reuse_and_wrong_selector_fail_before_disp
     client = workflow.client()
     monkeypatch.setattr(client, 'formal_capabilities', lambda: caps)
     provenance = {'checkpoint_sha256': '4' * 64}
-    monkeypatch.setattr(client, '_call', lambda method, path: {'ready': True, 'provenance': provenance})
+    monkeypatch.setattr(client, '_call', lambda method, path, **kw: {'ready': True, 'provenance': provenance})
     path = tmp_path / 'formal-binding.json'
     with pytest.raises(FormalV2Error) as mismatch:
         pin_formal_binding(tmp_path, workflow.deployment(client))

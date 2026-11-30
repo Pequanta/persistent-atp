@@ -254,7 +254,7 @@ def test_source_is_never_changed_to_goal():
         atp.artifacts.blobs.clear()
         with pytest.raises(MathsAIAPIError):
             atp.formal_search_start(request)
-        call.assert_called_once_with('GET', '/ready')
+        call.assert_called_once_with('GET', '/ready', expected_statuses={200, 503})
 
 
 def test_capabilities_block_unsupported_backend_input_and_environment():
@@ -306,7 +306,7 @@ def test_retry_and_cancel_from_recorded_examples_without_frontier_claim():
         with pytest.raises(MathsAIAPIError) as drift:
             atp.formal_search_retry(original['run_id'])
     assert drift.value.code == 'FORMAL_DEPLOYMENT_DRIFT'
-    calls.assert_called_once_with('GET', '/ready')
+    calls.assert_called_once_with('GET', '/ready', expected_statuses={200, 503})
     with pytest.raises(MathsAIAPIError):
         atp.formal_search_resume(original['run_id'], {'max_steps':1000})
     cancel = example('16-cancel')['response']['body']
@@ -548,3 +548,26 @@ def test_mcts_bad_preflight_issues_no_mutations(model, readiness, code):
             client.formal_search_start(request)
     upload.assert_not_called()
     assert error.value.code == code
+
+
+@pytest.mark.parametrize('status, readiness, accepted', [
+    (503, {'ready': False, 'backends': {'accepted-gnn': {'ready': False}, 'mcts-actor-critic': {'ready': True}}}, True),
+    (503, {'ready': False, 'backends': {'mcts-actor-critic': {'ready': False}}}, False),
+    (503, {'ready': True}, False),
+    (503, {'ready': False, 'backends': {'mcts-actor-critic': {'ready': True}}}, False),
+    (200, {'ready': True, 'backends': {'accepted-gnn': {'ready': True}}}, False),
+    (200, {'ready': True, 'backends': {'mcts-actor-critic': {}}}, False),
+    (200, {'ready': True}, True),  # Legacy MCTS-only service.
+])
+def test_selected_worker_readiness(status, readiness, accepted):
+    client, *_ = setup_adapter()
+    digest = 'a' * 64
+    body = {**readiness, 'provenance': {'checkpoint_sha256': digest}}
+    model = {'tactic_model_artifact': 'sha256:' + digest}
+    with patch('mathproof.maths_ai_http.bounded_request', return_value=(status, canonical_json(body), None)):
+        if accepted:
+            assert client.verify_mcts_checkpoint(model) == model['tactic_model_artifact']
+        else:
+            with pytest.raises(MathsAIAPIError) as error:
+                client.verify_mcts_checkpoint(model)
+            assert error.value.code == 'MCTS_IDENTITY_UNAVAILABLE'

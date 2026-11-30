@@ -64,7 +64,8 @@ def _managed_cycle(tmp_path, backend, deployment, profile, pin):
 
 
 def _exercise_receiver(tmp_path, backend, deployment, profile, pin, spec):
-    service = OperationService(tmp_path / 'receiver', formal_config=FormalProviderConfig.from_environment(),
+    service = OperationService(tmp_path / 'receiver', profile=os.getenv('ATP_TEST_RECEIVER_PROFILE', 'reference'),
+        formal_config=FormalProviderConfig.from_environment(),
         intake_config=IntakeConfig('DeepSeek', 'leanprover/lean4:v4.10.0-rc1', imports=('Init','Mathlib')))
     def submit(operation, **arguments):
         result = service.submit({'schema_version': 1, 'workspace': 'reference', 'request_id': operation,
@@ -93,9 +94,21 @@ def _exercise_receiver(tmp_path, backend, deployment, profile, pin, spec):
         assert obs['summary_artifact'] in content
         if backend == 'mcts-actor-critic':
             assert trace['runtime_checkpoint_sha256'] == pin['model']['tactic_model_artifact']
-            assert 'individual-tactic-outcomes-unavailable' in content
             assert 'no attempts recorded' not in content
-            assert obs['outcome']['search'] and obs['examples'] == []
+            assert obs['outcome']['search']
+            summary = json.loads(offline.artifacts.get(obs['summary_artifact']))
+            if os.environ.get('ATP_TEST_MCTS_REQUIRE_EVIDENCE') == '1':
+                assert summary.get('trial_observations') and summary.get('environment_evidence_hash')
+            if summary.get('trial_observations') is not None:
+                assert obs['coverage']['provider_coverage'] == summary['trial_observations']['coverage']
+                assert obs['coverage']['capture'] == 'complete' and obs['examples']
+                assert all(f"Native trial {row['ordinal']}" in content for row in obs['examples'])
+            else:
+                assert 'individual-tactic-outcomes-unavailable' in content and obs['examples'] == []
+            if 'environment_evidence_hash' in summary:
+                env = json.loads(offline.artifacts.get(obs['environment_evidence_artifact']))
+                assert summary['environment_evidence_hash'] == obs['environment_evidence_artifact']
+                assert env['environment_hash'] == pin['environment_hash']
         else:
             assert 'runtime_checkpoint_sha256' not in trace
             assert obs['examples'] and obs['outcome']['trials'] == 2

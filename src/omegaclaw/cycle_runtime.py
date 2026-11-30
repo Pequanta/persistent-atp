@@ -142,8 +142,8 @@ class CycleWorkflow:
         with service.lock:
             if cancelled() and not service.jobs.formal_state(operation):
                 service.formal._release(SimpleNamespace(**state['selection_lease']))
-        outcome = {**outcome, 'selected_move_id': state['selected_move_id'],
-            'cycle_disposition': 'cancelled' if outcome['lifecycle'] == 'cancelled' else 'formal-executed'}
+        disposition = {'cancelled': 'cancelled', 'failed': 'formal-refused'}.get(outcome['lifecycle'], 'formal-executed')
+        outcome = {**outcome, 'selected_move_id': state['selected_move_id'], 'cycle_disposition': disposition}
         state.update(phase='finished', outcome=outcome)
         self._save(operation, state)
         return outcome

@@ -177,3 +177,34 @@ def test_native_source_search_independent_replay_and_gate_promotion(tmp_path, tm
             next(fixture)
         except StopIteration:
             pass
+
+
+@pytest.mark.parametrize('defect', ['none', 'bytes', 'environment', 'toolchain'])
+def test_nested_environment_evidence_is_bound_before_retention(defect):
+    from unittest.mock import Mock
+    from mathproof.formal_v2_admission import _retain_environment
+    from mathproof.formal_v2 import address
+    from commit_gate.canon import canonical_json
+    inputs = {'lean-toolchain': 'lean-version\n', 'lake-manifest.json': '{"version":1}'}
+    manifest = {field: address(inputs[name].encode())[7:] for field, name in
+                [('lean_toolchain_sha256', 'lean-toolchain'), ('lake_manifest_sha256', 'lake-manifest.json')]}
+    identity = {'environment_id': 'mathlib', 'manifest': manifest}
+    request = {'environment_id': 'mathlib', 'environment_hash': content_hash(identity)}
+    data = {'format': 'maths-ai-mcts-environment-evidence-v1', **identity, **request,
+            'inputs': {k: {'text': v, 'sha256': address(v.encode())} for k,v in inputs.items()}}
+    if defect == 'toolchain':
+        data['inputs']['lean-toolchain']['text'] = 'another version'
+    if defect == 'environment':
+        data['environment_hash'] = address(b'other')
+    raw = canonical_json(data)
+    client = Mock()
+    client.get_artifact.return_value = raw
+    ref = address(raw) if defect != 'bytes' else address(b'wrong')
+    store = Artifacts()
+    if defect == 'none':
+        assert _retain_environment(client, store, ref, request) == ref
+        assert store.get(ref) == raw
+    else:
+        with pytest.raises(FormalV2Error):
+            _retain_environment(client, store, ref, request)
+        assert not store.values

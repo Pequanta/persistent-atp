@@ -570,8 +570,9 @@ class ReferenceReceiver:
                             expected_revision=request.preconditions.expected_revision,
                             on_progress=lambda report: self._progress(operation_id, report))
                     with self._service_lock:
-                        self.service.jobs.update(job['operation_id'], {**outcome, 'phase': 'finished',
-                            'transport_status': 'ok', 'operation_id': job['operation_id']})
+                        failed = outcome.get('lifecycle') == 'failed'
+                        self.service.jobs.update(job['operation_id'], {**outcome, 'phase': 'failed' if failed else 'finished',
+                            'transport_status': 'error' if failed else 'ok', 'operation_id': job['operation_id']})
             else:
                 outcome = self._execute_reference(request, operation_id)
             lifecycle = outcome.get('lifecycle') or ('failed' if outcome.get('phase') == 'failed'
@@ -659,7 +660,8 @@ class ReferenceReceiver:
         settled = (True if read_only or lifecycle in {'succeeded', 'cancelled'} and not unsettled
                    else None if lifecycle in TERMINAL_LIFECYCLES else False)
         evidence = None
-        if lifecycle == 'failed' and isinstance(request.action, (LemmaBridge, BoundedRefine)):
+        if lifecycle == 'failed' and isinstance(request.action, (FormalSearch, ProofCycle, SelectedProofCycle,
+                                                                 ParentRefine, LemmaBridge, BoundedRefine)):
             with self._service_lock:
                 job = self.service.jobs.conn.execute('SELECT * FROM operations WHERE request_id=? AND workspace=?',
                     (request.request_id, request.workspace_id)).fetchone()
@@ -972,7 +974,8 @@ class ReferenceReceiver:
             raise UnsupportedCapability('only terminal receiver-owned formal searches can be reconciled')
         result = json.loads(row['result']) if row['result'] else {}
         code = result.get('error_code') or ''
-        if (row['lifecycle'] != 'failed' and result.get('execution_settled') is True
+        if ((row['lifecycle'] != 'failed' or result.get('settlement_evidence'))
+                and result.get('execution_settled') is True
                 and not (isinstance(code, str) and code.endswith('RECONCILIATION_REQUIRED'))):
             raise UnsupportedCapability('formal search execution is already settled')
         return action

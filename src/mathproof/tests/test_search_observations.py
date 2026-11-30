@@ -84,3 +84,32 @@ def test_retained_mcts_exhaustion_preserves_counters_without_inventing_trials():
 
     with pytest.raises(ValueError, match='invalid MCTS search counters'):
         read_native_search(*case(invalid), 'p1/fr-1')
+
+
+def test_mcts_sample_keeps_provenance_and_accounts_for_receiver_limit():
+    from mathproof.search_observations import _mcts_observations
+    commands = ['skip', 'intro', 'unknown_tactic']
+    rows = [{'ordinal': i, 'command': text, 'command_sha256': hash_content(text.encode()),
+             'command_clipped': False, 'outcome': 'rejected' if i == 5 else 'accepted'}
+            for i, text in zip([1, 2, 5], commands)]
+    block = {'format': 'maths-ai-mcts-trial-observations-v1', 'coverage': {
+        'issued_total': 5, 'capture': 'complete', 'included': 3, 'omitted': 2}, 'examples': rows}
+    def observe():
+        return _mcts_observations({'outcome': 'unsolved', 'trial_observations': block}, {},
+                                  {'disposition': 'budget-exhausted', 'termination': {}}, {}, max_examples=2)
+    observed = observe()
+    assert [row['trial'] for row in observed['examples']] == [1, 5]
+    assert observed['coverage']['omitted_by_example_limit'] == 1
+    assert observed['coverage']['provider_coverage']['omitted'] == 2
+    block['coverage']['capture'] = 'partial'
+    assert observe()['coverage']['total'] is None
+    block['coverage'].update(issued_total=None, omitted=None)
+    assert observe()['coverage']['provider_coverage']['issued_total'] is None
+    rows[0]['command'] = 'changed'
+    with pytest.raises(ValueError, match='digest'):
+        observe()
+    rows[0]['command_clipped'] = True
+    assert observe()['examples'][0]['command_sha256'] == hash_content(b'skip')
+    rows[1]['ordinal'] = 1
+    with pytest.raises(ValueError, match='trial example'):
+        observe()
