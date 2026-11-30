@@ -285,6 +285,45 @@ def test_managed_omega_task_uses_public_receiver_and_reports_verified_loop(bound
     finally:adapter.close();receiver.close()
 
 
+def test_admitted_bounded_deadline_is_distinct_from_cancellation(bounded_case, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from omegaclaw import bounded_runtime, receiver as receiver_module
+    from omegaclaw.tests.test_formal_v2_receiver import checked_receiver
+    from persistent_atp_client import AsyncClient, Preconditions
+    from persistent_atp_client.adapters.local import LocalReceiverAdapter
+    from persistent_atp_client.models import refinement_policy_from_dict
+
+    service, proof, llm, _, request = bounded_case
+    receiver = checked_receiver(service)
+    queued = []
+    monkeypatch.setattr(receiver, '_schedule', queued.append)
+
+    async def scenario():
+        args = request['arguments']
+        deadline = datetime.fromisoformat(args['deadline'])
+        async with AsyncClient(LocalReceiverAdapter(receiver)) as client:
+            handle = await client.bounded_refine(proof, refinement_policy_from_dict(json.loads(args['policy'])),
+                workspace_id='reference', deadline=deadline, preconditions=Preconditions(
+                    expected_revision=int(args['expected_revision']), expected_theorem_hash=args['expected_theorem_hash']))
+            # The request was admitted while eligible. Advance both executor clocks before dispatch.
+            expired = deadline + timedelta(seconds=1)
+            monkeypatch.setattr(receiver_module, 'datetime', SimpleNamespace(now=lambda tz: expired))
+            monkeypatch.setattr(bounded_runtime, 'time', SimpleNamespace(time=expired.timestamp))
+            operation, = queued
+            receiver._execute(operation)
+            result = (await handle.wait(timeout=3)).result
+            assert result['reason'] == 'TASK_DEADLINE_REACHED'
+            assert result['execution_settled'] is True and result['research_used'] == 0
+            assert result['bounded_usage'] == {'search': 0, 'replay': 0}
+            assert not llm.history
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        receiver.close()
+
+
 def test_known_lemma_usage_refusal_survives_restart_before_settlement(bounded_case,monkeypatch):
     service,proof,llm,backend,request=bounded_case
     ignore_parent_lemma(backend,monkeypatch)

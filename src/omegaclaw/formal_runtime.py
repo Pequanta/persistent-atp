@@ -242,6 +242,29 @@ class FormalWorkflow:
     def _release(self, lease):
         self.service.store.release_lease(lease.proof_id, lease.lease_id, fencing_token=lease.fencing_token)
 
+    def _recover_admitted_search(self, operation, proof, claim, state, run):
+        """Finish the operational write after admission, under the service lock."""
+        binding = state.get('binding')
+        request = state['request']
+        lease = state['search_lease']
+        pointer = run.fields['provider_binding_artifact']
+        # Older runs have no operation_id field but use the same derived run id.
+        if (run.node_id != f'{proof}/fr-{int(content_hash(operation)[7:], 16)}'
+                or run.fields.get('operation_id', operation) != operation
+                or state['proof_id'] != proof or state['claim_id'] != claim
+                or not binding or binding['request'] != request
+                or request['proof_id'] != proof or request['claim_id'] != claim
+                or request['run_id'] != run.node_id or content_hash(binding) != pointer
+                or self.service.artifacts.get(pointer) != canonical_json(binding)):
+            raise FormalV2Error('admitted search differs from the saved operation binding')
+        if (lease['selected_move_id'] != run.node_id or
+                any(lease[key] != request[key] for key in ('proof_id', 'lease_id', 'fencing_token', 'base_revision'))):
+            raise FormalV2Error('saved search lease differs from the admitted request')
+        if state['phase'] == 'searching':
+            self._release(SimpleNamespace(**lease))
+            state['phase'] = 'search-admitted'
+            self._save(operation, state)
+
     @staticmethod
     def _accepted(result):
         if not result.accepted:
@@ -532,9 +555,9 @@ class FormalWorkflow:
         while True:
             with service.lock:
                 imported = service.view.node(run)
-                admitted = bool(imported and imported.fields.get('provider_binding_artifact'))
-            if admitted:
-                break
+                if imported and imported.fields.get('provider_binding_artifact'):
+                    self._recover_admitted_search(operation, proof, claim, state, imported)
+                    break
             try:
                 client.formal_search_status(run)
                 snapshot, canonical = client.cached_evidence(run)

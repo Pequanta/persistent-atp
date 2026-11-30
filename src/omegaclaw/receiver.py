@@ -536,17 +536,20 @@ class ReferenceReceiver:
                 if job['phase'] in {'finished', 'failed'}:
                     outcome = job
                 else:
-                    def cancelled():
+                    def cancel_requested():
                         with self._lock:
                             return self._db.execute('SELECT lifecycle FROM requests WHERE operation_id=?',
-                                (operation_id,)).fetchone()['lifecycle'] == 'cancelling' or (
-                                request.deadline is not None and request.deadline <= datetime.now(timezone.utc))
+                                (operation_id,)).fetchone()['lifecycle'] == 'cancelling'
+
+                    def cancelled():
+                        return cancel_requested() or (
+                            request.deadline is not None and request.deadline <= datetime.now(timezone.utc))
                     if native_bounded:
                         action=request.action
                         outcome=self.service.bounded.run(job['operation_id'],action.proof_id,to_dict(action.policy),
                             expected_revision=request.preconditions.expected_revision,
                             theorem_hash=request.preconditions.expected_theorem_hash,deadline=request.deadline.timestamp(),
-                            cancelled=cancelled,on_progress=lambda report:self._progress(operation_id,report))
+                            cancelled=cancel_requested,on_progress=lambda report:self._progress(operation_id,report))
                     elif native_refinement:
                         action = request.action
                         outcome = self.service.refinement.run(job['operation_id'], action.proof_id,

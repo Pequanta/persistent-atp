@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from functools import wraps
+from threading import RLock, local
 from typing import Any, Iterator, Mapping
 
+from commit_gate.apply import apply_ops
 from commit_gate.state import EdgeRecord, MemoryView, NodeRecord, ReadView
 from mork.atoms import (
     edge_atoms,
@@ -16,9 +19,9 @@ from mork.atoms import (
     projected_atom,
 )
 
-from .ffi import MorkSpace
+from .ffi import MorkError, MorkSpace
 
-__all__ = ["MorkView", "decode", "encode", "tokens"]
+__all__ = ["MorkView", "ProjectionUnavailable", "decode", "encode", "tokens"]
 
 
 def decode(token: str) -> Any:
@@ -87,6 +90,31 @@ def _chunk_text(token: str) -> str:
     return chunk
 
 
+class ProjectionUnavailable(MorkError):
+    """A native write was interrupted. The gate must replay this proof."""
+
+
+# MORK has one native space per process, even across different wrappers.
+_projection_lock = RLock()
+_incomplete: dict[str, int] = {}
+_writer = local()
+
+
+def _graph_read(key):
+    def decorate(method):
+        @wraps(method)
+        def read(self, *args, **kwargs):
+            identity = args[0] if args else kwargs[key]
+            proof = extract_proof_id(identity)
+            with _projection_lock:
+                shared_read = identity.startswith("sha256:") and not getattr(_writer, "active", False)
+                if proof in _incomplete or (_incomplete and shared_read):
+                    raise ProjectionUnavailable(f"projection for {identity!r} requires journal repair")
+                return method(self, *args, **kwargs)
+        return read
+    return decorate
+
+
 class MorkView:
     """Read and write all proofs in the process-wide MORK space.
 
@@ -99,6 +127,7 @@ class MorkView:
 
     # ---------------------------------------------------------------- reads
 
+    @_graph_read("proof_id")
     def nodes(
         self, proof_id: str, label: str | None = None
     ) -> tuple[NodeRecord, ...]:
@@ -127,6 +156,7 @@ class MorkView:
         ]
         return tuple(sorted(records, key=lambda record: record.node_id))
 
+    @_graph_read("proof_id")
     def edges(
         self, proof_id: str, rel_type: str | None = None
     ) -> tuple[EdgeRecord, ...]:
@@ -169,27 +199,18 @@ class MorkView:
         """The shared `ReadView` enumeration; same records as `edges()`."""
         return self.edges(proof_id, rel_type)
 
+    @_graph_read("proof_id")
     def snapshot(self, proof_id: str) -> tuple[int, ReadView]:
         """Copy one proof at a stable projected revision for validation."""
-        for _ in range(3):
-            revision = self.projected_revision(proof_id)
-            clone = MemoryView()
+        revision = self.projected_revision(proof_id)
+        clone = MemoryView()
+        for node in self.nodes(proof_id):
+            clone.add_node(node.node_id, node.label, node.fields)
+        for edge in self.edges(proof_id):
+            clone.add_edge(edge.rel_type, edge.src_id, edge.dst_id, edge.edge_id, edge.fields)
+        return revision, clone
 
-            for node in self.nodes(proof_id):
-                clone.add_node(node.node_id, node.label, node.fields)
-            for edge in self.edges(proof_id):
-                clone.add_edge(
-                    edge.rel_type,
-                    edge.src_id,
-                    edge.dst_id,
-                    edge.edge_id,
-                    edge.fields,
-                )
-
-            if revision == self.projected_revision(proof_id):
-                return revision, clone
-        raise RuntimeError("MORK projection changed while taking a snapshot")
-
+    @_graph_read("node_id")
     def node(self, node_id: str) -> NodeRecord | None:
         proof_id = extract_proof_id(node_id)
         local_id = extract_local_id(node_id)
@@ -204,6 +225,7 @@ class MorkView:
             dict(self._read_fields("field", proof_id, local_id)),
         )
 
+    @_graph_read("edge_id")
     def edge(self, edge_id: str) -> EdgeRecord | None:
         proof_id = extract_proof_id(edge_id)
         local_id = extract_local_id(edge_id)
@@ -216,6 +238,7 @@ class MorkView:
         rel_type, src, dst = (decode(token) for token in tokens(rows[0]))
         return self._edge_record(proof_id, local_id, rel_type, src, dst)
 
+    @_graph_read("node_id")
     def edges_from(self, node_id: str, rel_type: str) -> tuple[EdgeRecord, ...]:
         # Content addresses can be referenced by edges owned by several proofs.
         proof = (
@@ -242,6 +265,7 @@ class MorkView:
             )
         return tuple(records)
 
+    @_graph_read("node_id")
     def edges_to(self, node_id: str, rel_type: str) -> tuple[EdgeRecord, ...]:
         """Read incoming edges through the materialized reverse-edge index."""
         proof = (
@@ -268,6 +292,7 @@ class MorkView:
             )
         return tuple(records)
 
+    @_graph_read("proof_id")
     def atoms(self, proof_id: str) -> list[str]:
         """Every canonical graph atom for one proof, sorted."""
         proof = encode(proof_id)
@@ -339,16 +364,41 @@ class MorkView:
     # ----------------------------------------------------------------- mark
 
     def projected_revision(self, proof_id: str) -> int:
-        marks = self._space.match(
-            f"(projected {encode(proof_id)} $revision)", "$revision"
-        )
-        return max((int(decode(mark)) for mark in marks), default=0)
+        with _projection_lock:
+            if proof_id in _incomplete:
+                return _incomplete[proof_id]
+            marks = self._space.match(f"(projected {encode(proof_id)} $revision)", "$revision")
+            return max((int(decode(mark)) for mark in marks), default=0)
 
+    @_graph_read("proof_id")
     def record_projected(self, proof_id: str, revision: int) -> None:
         if revision <= self.projected_revision(proof_id):
             return
         self._replace(f"(projected {encode(proof_id)} $revision)")
         self._space.add(projected_atom(proof_id, revision))
+
+    def apply_projected_event(self, proof_id, revision, ops):
+        """Publish one complete journal event, including its watermark."""
+        with _projection_lock:
+            previous = self.projected_revision(proof_id)
+            if revision <= previous:
+                return
+            if revision != previous + 1:
+                raise ValueError(f"expected projection revision {previous + 1}, got {revision}")
+            # Only the writer holds the lock here. Permit its own reads while
+            # replaying and restore invalidation if the repair also fails.
+            repairing = _incomplete.pop(proof_id, None) is not None
+            generation = MorkSpace.write_generation
+            _writer.active = True
+            try:
+                apply_ops(self, ops)
+                self.record_projected(proof_id, revision)
+            except BaseException:
+                if repairing or MorkSpace.write_generation != generation:
+                    _incomplete[proof_id] = previous
+                raise
+            finally:
+                _writer.active = False
 
     # -------------------------------------------------------------- helpers
 

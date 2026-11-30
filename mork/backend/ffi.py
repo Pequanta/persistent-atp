@@ -99,6 +99,10 @@ class MorkSpace:
     caller's job. See `mork.backend.view` for the atom shapes this project uses.
     """
 
+    # All wrappers address the same native space. Count attempted writes so a
+    # journal event which fails before touching it can leave the old view readable.
+    write_generation = 0
+
     def __init__(self, library_path: str | None = None):
         path = library_path or os.environ.get(_ENV_VAR)
         if not path:
@@ -126,6 +130,8 @@ class MorkSpace:
 
     def _command(self, command: bytes, payload: bytes = b"") -> str:
         """Run one FFI command and decode its reply."""
+        if command in (b"add-atoms", b"remove-atoms"):
+            MorkSpace.write_generation += 1
         buffer = self._call(command, payload)
         if not buffer.ptr:
             return ""

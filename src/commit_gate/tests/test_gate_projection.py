@@ -8,6 +8,9 @@ under its own proof id.
 """
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
 
 from commit_gate.apply import apply_ops
 from commit_gate.gate import CommitGate, ProjectionError
@@ -16,7 +19,7 @@ from commit_gate.proposal import Proposal
 from commit_gate.reasons import Reason
 from commit_gate.state import EdgeRecord, MemoryView, NodeRecord
 from commit_gate.store import JournalStore
-from mork.backend import MorkSpace, MorkUnavailable, MorkView
+from mork.backend import MorkSpace, MorkUnavailable, MorkView, ProjectionUnavailable
 
 try:
     _SPACE = MorkSpace()
@@ -295,6 +298,55 @@ class TestCatchUp(MorkGateCase):
         self.assertEqual(self.store.head(self.proof)[0], 2)
         self.assertEqual(self.view.projected_revision(self.proof), 1)
         self.assertEqual(self.view.node(self.id_for("fs1")).fields["status"], "open")
+
+    def test_partial_revision_is_hidden_until_repaired(self):
+        self.commit_open_state()
+        reader = MorkView(MorkSpace())
+        other = self.id_for("other")
+        proposal = self.propose(
+            SetField("FormalState", self.id_for("fs1"), "status", "expanded", "open"),
+            UpsertNode("FormalState", other, {"status": "open"}),
+            base_revision=1,
+        )
+        with patch.object(self.view, "add_node", side_effect=RuntimeError("projection interrupted")):
+            with self.assertRaises(ProjectionError):
+                self.gate.commit(proposal)
+        self.assertEqual(reader.projected_revision(self.proof), 1)
+        with self.assertRaises(ProjectionUnavailable):
+            reader.snapshot(self.proof)
+        with self.assertRaises(ProjectionUnavailable):
+            reader.node(self.id_for("fs1"))
+        self.assertEqual(self.gate.catch_up(self.proof), {self.proof: 1})
+        revision, snapshot = reader.snapshot(self.proof)
+        self.assertEqual(revision, 2)
+        self.assertEqual(snapshot.node(self.id_for("fs1")).fields["status"], "expanded")
+        self.assertIsNotNone(snapshot.node(other))
+        self.assertEqual(self.gate.catch_up(self.proof), {})
+
+    def test_reader_waits_for_the_whole_revision(self):
+        self.commit_open_state()
+        reader = MorkView(MorkSpace())
+        started = Event()
+        def read():
+            started.set()
+            return reader.snapshot(self.proof)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            original_add = self.view.add_node
+            def read_during_add(*args):
+                nonlocal future
+                future = pool.submit(read)
+                self.assertTrue(started.wait(3))
+                original_add(*args)
+            future = None
+            other = self.id_for("other")
+            with patch.object(self.view, "add_node", side_effect=read_during_add):
+                result = self.gate.commit(self.propose(
+                    SetField("FormalState", self.id_for("fs1"), "status", "expanded", "open"),
+                    UpsertNode("FormalState", other, {"status": "open"}), base_revision=1))
+            self.assertTrue(result.accepted, result.rejections)
+            revision, snapshot = future.result(timeout=3)
+            self.assertEqual(revision, 2)
+            self.assertIsNotNone(snapshot.node(other))
 
     def test_the_mark_advances_with_each_commit(self):
         self.assertEqual(self.view.projected_revision(self.proof), 0)

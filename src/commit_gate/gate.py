@@ -135,17 +135,23 @@ class CommitGate:
 
         replayed = 0
         for revision, payload in self._store.read_events_after(proof_id, mark):
-            try:
-                event = Proposal.from_dict(payload)
-                if event.proof_id != proof_id or not event.ops:
-                    raise ValueError("journal event has the wrong proof or no operations")
-                apply_ops(self._projection, event.ops)
-            except Exception as exc:
-                raise ProjectionError(revision, "", exc) from exc
-            # Marked per event: an interrupted replay resumes rather than restarts.
-            self._projection.record_projected(proof_id, revision)
+            self._project_event(proof_id, revision, payload, "")
             replayed += 1
         return replayed
+
+    def _project_event(self, proof_id, revision, payload, event_hash):
+        try:
+            event = Proposal.from_dict(payload)
+            if event.proof_id != proof_id or not event.ops:
+                raise ValueError("journal event has the wrong proof or no operations")
+            publish = getattr(self._projection, "apply_projected_event", None)
+            if publish is None:
+                apply_ops(self._projection, event.ops)
+                self._projection.record_projected(proof_id, revision)
+            else:
+                publish(proof_id, revision, event.ops)
+        except Exception as exc:
+            raise ProjectionError(revision, event_hash, exc) from exc
 
     def validate(self, proposal: Proposal) -> list[Rejection]:
         """Validate against the exact journal revision this proposal names."""
@@ -250,15 +256,9 @@ class CommitGate:
                     (payload,) = self._store.read_events_between(
                         proposal.proof_id, revision - 1, revision
                     )
-                    event = Proposal.from_dict(payload)
-                    if event.proof_id != proposal.proof_id or not event.ops:
-                        raise ValueError(
-                            "journal event has the wrong proof or no operations"
-                        )
-                    apply_ops(self._projection, event.ops)
                 except Exception as exc:
                     raise ProjectionError(revision, event_hash, exc) from exc
-                self._projection.record_projected(proposal.proof_id, revision)
+                self._project_event(proposal.proof_id, revision, payload, event_hash)
             return CommitResult(
                 accepted=True,
                 rejections=(),
