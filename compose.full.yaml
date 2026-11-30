@@ -20,7 +20,7 @@ services:
       timeout: 3s
       retries: 20
   installation-init:
-    image: persistent-atp/receiver:local
+    image: ${PERSISTENT_ATP_REFERENCE_IMAGE:-persistent-atp/receiver:local}
     user: "0:0"
     entrypoint: [python, -m, omegaclaw.deployment]
     command: [init-receiver, --installation, /installation, --state, /var/lib/atp/state,
@@ -39,7 +39,7 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
     volumes: [model-assets:/assets]
   schema-init:
-    image: persistent-atp/receiver-production:local
+    image: ${PERSISTENT_ATP_PRODUCTION_IMAGE:-persistent-atp/receiver-production:local}
     entrypoint: [python, -m, artifacts.schema]
     environment:
       ARTIFACT_DB_URL: ""
@@ -77,7 +77,7 @@ services:
     read_only: true
     tmpfs: [/tmp]
   receiver:
-    image: persistent-atp/receiver-production:local
+    image: ${PERSISTENT_ATP_PRODUCTION_IMAGE:-persistent-atp/receiver-production:local}
     depends_on:
       schema-init: {condition: service_completed_successfully}
       binding-init: {condition: service_completed_successfully}

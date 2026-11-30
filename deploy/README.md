@@ -198,6 +198,24 @@ Existing intake, bounded and parent-refinement checkpoints using the previous co
 
 ### External MCTS formal provider
 
+For a trace that others can reproduce on this Docker host, build both receiver
+images from a Git revision and save the resulting pin alongside the trace.
+This uses the installed native-assets image. The build checks the source
+inventory, installed schemas, and receiver modules before publishing the two
+immutable local image IDs. It leaves the usual `:local` tags available.
+
+```bash
+bash scripts/pin-receiver-build.sh .runs/mcts-baseline/receiver.env HEAD
+docker compose --env-file .env --env-file .runs/mcts-baseline/receiver.env \
+  -p atp-mcts -f compose.full.yaml -f compose.mcts.yaml up --pull never -d --wait receiver
+```
+
+The same pin works with the bundled GNN configuration by omitting
+`-f compose.mcts.yaml`. Keep the pin with the provider's formal binding and
+the proof export. On another Docker host, rebuild from the recorded Git
+revision or transfer the pinned images. Use the packaged receiver code and
+schemas for this comparison.
+
 The base Compose file uses the bundled `constructed` deployment and
 `constructed-best-first-v1` profile. For an already running formal-v2 MCTS
 provider published on host port 8000, use receiver images built from this checkout

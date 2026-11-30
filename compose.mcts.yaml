@@ -10,7 +10,7 @@ services:
   provider:
     profiles: [bundled-gnn]
   binding-init:
-    image: persistent-atp/receiver:local
+    image: ${PERSISTENT_ATP_REFERENCE_IMAGE:-persistent-atp/receiver:local}
     entrypoint: [python, -m, omegaclaw.deployment]
     command: [init-binding]
     environment: *mcts-settings
