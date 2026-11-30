@@ -17,6 +17,10 @@ from .service import OperationService
 class ReferenceTaskHost:
     """A key-free scripted profile. Only the engine handles proof mutations."""
 
+    @staticmethod
+    def profile():
+        return {"mode": "reference", "native_search": False, "independent_replay": False}
+
     def __init__(self, root: Path):
         with ExitStack() as opening:
             service = OperationService(root / "receiver")
