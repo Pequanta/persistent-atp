@@ -1529,3 +1529,17 @@ def test_real_websocket_reconnect_retries_final_with_same_id(channel, task_host,
         ws._thread.join(timeout=3)
         server.shutdown()
         thread.join(timeout=3)
+
+
+def test_submission_expiry_survives_redelivery(task_host):
+    adapter, port, clock = task_host
+    expiry = clock[0] + 2
+    task = accept(adapter, expires_at=expiry)
+    clock[0] += 3
+    assert accept(adapter, expires_at=expiry) == task
+    assert adapter.state.snapshot()["tasks"][task]["deadline"] == expiry
+    with pytest.raises(ValueError, match="different content"):
+        accept(adapter, expires_at=clock[0] + 100)
+    settled = finish(adapter, task)
+    assert settled["reason"] == "TASK_DEADLINE_REACHED"
+    assert not port.calls

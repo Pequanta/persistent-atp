@@ -51,7 +51,7 @@ class TaskWorkflow:
             raise ValueError("task message ID must be a bounded string")
         if not isinstance(request, dict) or set(request) - {
             "spec", "workspace", "max_cycles", "max_research", "timeout_seconds", "reply_prefix",
-            "proof_id", "expected_revision", "expected_theorem_hash",
+            "proof_id", "expected_revision", "expected_theorem_hash", "expires_at",
             'refinement_policy','refinement_budget'
         }:
             raise ValueError("invalid persistent_atp task fields")
@@ -72,6 +72,11 @@ class TaskWorkflow:
             raise ValueError("reply prefix must be a bounded single line")
         normalized = {"spec": spec, "workspace": workspace, "max_cycles": cycles,
                       "max_research": research, "timeout_seconds": timeout, "reply_prefix": prefix}
+        if "expires_at" in request:
+            expiry = request["expires_at"]
+            if type(expiry) not in (int, float) or not 0 < expiry < math.inf:
+                raise ValueError("task expiry must be a positive finite Unix timestamp")
+            normalized["expires_at"] = expiry
         if request.get('refinement_policy') is not None:
             if request['refinement_policy'] not in {'bounded-v1','bounded-v2'} or not 1<=cycles<=2:
                 raise ValueError('bounded-v1 requires one or two parent attempts')
@@ -114,7 +119,8 @@ class TaskWorkflow:
             now = self.adapter._clock()
             data["tasks"][identity] = {"id": identity, "source": source, "message_id": message_id,
                 "request": normalized, "phase": "attach" if proof else "create", "steps": {}, "proof_id": proof,
-                "created_at": now, "deadline": now + timeout, "cycles": 0, "research": 0,
+                "created_at": now, "deadline": min(now + timeout, normalized.get("expires_at", now + timeout)),
+                "cycles": 0, "research": 0,
                 "last_progress_at": now, "errors": [], "reason": None, "delivery": None}
             data["input_mode"] = "managed"
             return identity
