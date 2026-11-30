@@ -12,7 +12,7 @@ from omegaclaw.evidence_report import classify_export
 from omegaclaw.probe_inputs import DEFAULT_POLICY
 from omegaclaw.lemma_reuse import validate_binding, validate_export_binding, verified_lemma
 from omegaclaw.tests.test_deployed_refinement import export_view, refinement_export, coordinator_report
-from omegaclaw.tests.test_refinement_probe import aligned_graph
+from omegaclaw.tests.test_refinement_probe import aligned_graph, bind_constructed_run
 from omegaclaw.tests.test_lemma_reuse import verified_graph
 from omegaclaw.tests.test_reuse_environment import pinned_environment, mathlib_graph
 
@@ -119,11 +119,13 @@ def mathlib_refinement(graph, outcome, path, profile):
         report.update(source_hash=source_hash, environment_hash=profile['environment_hash'])
         graph.view.set_field(alignment_id, 'source_hash', source_hash)
         graph.view.set_field(alignment_id, 'report_artifact', put(report))
+    bind_constructed_run(graph, 'p1/cert-1')
+    bind_constructed_run(graph, 'p1/cert-parent')
     binding_ref = put(verified_lemma(graph, 'p1', 'p1/c-2'))
     graph.view.set_field('p1/fd-parent', 'lemma_reuse_artifact', binding_ref)
     parent = verified_claim(graph, 'p1', 'p1/c-1')
     audit = json.loads(graph.artifacts.get(outcome['lemma_use_audit_artifact']))
-    audit.update(environment_hash=profile['environment_hash'], source_artifact_hash=source,
+    audit.update(certificate_hash=parent['certificate_hash'], environment_hash=profile['environment_hash'], source_artifact_hash=source,
         source_hash=parent['native_source_hash'], lemma_binding_artifact=binding_ref,
         audit_environment=environment_binding(profile))
     audit_ref = put(audit)

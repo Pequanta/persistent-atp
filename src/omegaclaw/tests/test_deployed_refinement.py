@@ -8,7 +8,7 @@ from commit_gate.canon import GENESIS_HASH, chain_hash, content_hash
 from omegaclaw.deployed_refinement import assess_refinement_export
 from omegaclaw.probe_inputs import DEFAULT_POLICY
 from omegaclaw.tests.test_lemma_reuse import verified_graph
-from omegaclaw.tests.test_refinement_probe import aligned_graph
+from omegaclaw.tests.test_refinement_probe import aligned_graph, bind_constructed_run
 
 
 def export_view(service, proof='p1'):
@@ -94,6 +94,7 @@ def refinement_export(aligned_graph):
     for i, edge in enumerate(list(view.list_edges('p1'))):
         if edge.src_id in substitutions:
             view.add_edge(edge.rel_type, substitutions[edge.src_id], substitutions.get(edge.dst_id, edge.dst_id), 'p1/parent-edge-' + str(i))
+    bind_constructed_run(graph, 'p1/cert-parent')
     view.add_node('p1/obs', 'Obstruction', {'kind': 'search-policy', 'formal_run_id': 'p1/fr-initial'})
     view.add_node('p1/fr-initial', 'FormalRun', {'status': 'stagnated'})
     research = {'format': 'omega-lemma-bridge-result-v1', 'proof_id': 'p1', 'claim_id': 'p1/c-1',
@@ -221,13 +222,34 @@ def test_compact_coordinator_report_requires_the_original_complete_operation(ref
             literal_target='True', operations=operations)
 
 
-@pytest.mark.parametrize('complete_operation', [True, False])
-def test_deployed_client_refreshes_complete_operations_after_compact_final(tmp_path, monkeypatch, refinement_export, complete_operation):
+def run_container_report(tmp_path, monkeypatch, raw, final, spec, request, expectation):
+    """Exercise the acceptance client offline with recorded receiver responses."""
     import queue
     import threading
     from types import SimpleNamespace
     import omegaclaw.container_acceptance as client
     from omegaclaw.probe_inputs import REPLY_PREFIX
+    class Session:
+        def __init__(self, *args, **kwargs):
+            self.lock = threading.Lock(); self.ws = SimpleNamespace(send=lambda value: None)
+            self.replies = queue.Queue(); self.frames = []
+            self.replies.put({'text': REPLY_PREFIX + ' — result\n' + json.dumps(final)})
+        def wait(self, *args): pass
+        def ping(self): pass
+        def close(self): pass
+    async def export(*args, **kwargs):
+        (tmp_path / 'proof-export.json').write_bytes(raw)
+        return {'lifecycle': 'succeeded'}
+    (tmp_path / 'spec.json').write_text(json.dumps(spec)); (tmp_path / 'token').write_text('test-only')
+    monkeypatch.setattr(client, 'request', request); monkeypatch.setattr(client, 'Session', Session)
+    monkeypatch.setattr(client, 'export_proof', export)
+    result = client.main(['--spec', str(tmp_path / 'spec.json'), '--token-file', str(tmp_path / 'token'),
+        '--output', str(tmp_path), '--expect', expectation])
+    return result, json.loads((tmp_path / 'report.json').read_text())
+
+
+@pytest.mark.parametrize('complete_operation', [True, False])
+def test_deployed_client_refreshes_complete_operations_after_compact_final(tmp_path, monkeypatch, refinement_export, complete_operation):
     graph, outcome = refinement_export
     # The deployed client checks the complete source specification, rather than
     # the deliberately abbreviated historical spec used by the shared fixture.
@@ -250,25 +272,7 @@ def test_deployed_client_refreshes_complete_operations_after_compact_final(tmp_p
             # after delivery must refresh it, rather than reuse that poll.
             return operations if complete_operation and len(calls) > 1 else []
         return {'formal_verified': True, 'literal_target': 'True', 'revision': 1, 'journal_hash': bundle['head'][1]}
-    class Session:
-        def __init__(self, *args, **kwargs):
-            self.lock = threading.Lock(); self.ws = SimpleNamespace(send=lambda value: None)
-            self.replies = queue.Queue(); self.frames = []
-            self.replies.put({'text': REPLY_PREFIX + ' — result\n' + json.dumps(final)})
-        def wait(self, *args): pass
-        def ping(self): pass
-        def close(self): pass
-    async def export(*args, **kwargs):
-        (tmp_path / 'proof-export.json').write_bytes(raw)
-        return {'lifecycle': 'succeeded'}
-    spec = {'theorem': 'True', 'definitions': {}, 'assumptions': [], 'quantifier_domains': {},
-        'allowed_background': [], 'targets': ['True'], 'verification_policy': {'independent_lean_replay': True}}
-    (tmp_path / 'spec.json').write_text(json.dumps(spec)); (tmp_path / 'token').write_text('test-only')
-    monkeypatch.setattr(client, 'request', request); monkeypatch.setattr(client, 'Session', Session)
-    monkeypatch.setattr(client, 'export_proof', export)
-    result = client.main(['--spec', str(tmp_path / 'spec.json'), '--token-file', str(tmp_path / 'token'),
-        '--output', str(tmp_path), '--expect', 'verified-refinement'])
-    saved = json.loads((tmp_path / 'report.json').read_text())
+    result, saved = run_container_report(tmp_path, monkeypatch, raw, final, spec, request, 'verified-refinement')
     assert result == (0 if complete_operation else 1), saved
     assert saved['passed'] is complete_operation
     if complete_operation:

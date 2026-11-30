@@ -20,9 +20,45 @@ SPEC={'theorem':'For every proposition P, P implies P.','definitions':{},'assump
     'targets':['For every proposition P, P implies P.'],'verification_policy':{'independent_lean_replay':True}}
 
 
+def bind_constructed_run(service, cert_id):
+    """Bind the constructed-proof fixture to the source and replay it currently represents."""
+    view = service.view
+    def store(record):
+        return service.artifacts.put(canonical_json(record))
+
+    cert = view.node(cert_id).fields
+    run = cert['producer_run_id']
+    declaration, = view.edges_from(cert_id, 'CERTIFIES')
+    replay, = view.edges_from(cert_id, 'REPLAYED_BY')
+    inputs = {k: cert[k] for k in ('input_artifact_hash', 'source_artifact_hash')}
+    resolved = {'backend': 'accepted-gnn', 'environment_hash': cert['environment_hash']}
+    request = {'run_id': run, 'formal_declaration_id': declaration.dst_id,
+               'environment_hash': cert['environment_hash'], 'backend': {'name': 'accepted-gnn'}}
+    identity = {'run_id': run, 'request_digest': content_hash(request), 'attempts': 1, **inputs}
+    envelope = json.loads(service.artifacts.get(cert['artifact_hash']))
+    envelope.update(run_id=run, attempt=1, backend='accepted-gnn', environment_hash=cert['environment_hash'], **inputs)
+    cert_ref = store(envelope)
+    result = {**identity, 'backend': request['backend'],
+              'certificate': {'producer_run_id': run, 'artifact_hash': cert_ref}}
+    snapshot = {**identity, 'resolved': resolved, 'result': result}
+    binding = store({'format': 'persistent-atp-formal-v2-binding-v1', 'request': request, 'snapshot': snapshot})
+    view.add_node(run, 'FormalRun', {'actor': cert['actor'], 'provider_binding_artifact': binding,
+                  'provider_result_artifact': store(result), 'provider_attempt': 1,
+                  'environment_hash': cert['environment_hash'], **inputs})
+    view.add_edge('PRODUCED_CERTIFICATE', run, cert_id, run + '/certificate')
+    view.add_edge('SEARCHES', run, declaration.dst_id, run + '/declaration')
+    view.set_field(cert_id, 'artifact_hash', cert_ref)
+    view.set_field(cert_id, 'binding_artifact_hash', binding)
+    receipt = json.loads(service.artifacts.get(view.node(replay.dst_id).fields['receipt_artifact']))
+    receipt['certificate_hash'] = cert_ref
+    view.set_field(replay.dst_id, 'artifact_hash', cert_ref)
+    view.set_field(replay.dst_id, 'receipt_artifact', store(receipt))
+
+
 @pytest.fixture
 def aligned_graph(verified_graph):
     service=verified_graph
+    bind_constructed_run(service, 'p1/cert-1')
     cert=service.view.node('p1/cert-1').fields
     # The stored input may preserve whitespace while alignment hashes its
     # canonical parsed form.
@@ -101,6 +137,13 @@ def test_unknown_work_keeps_its_full_reservation():
 ])
 def test_duplicate_children_or_inconsistent_allowances_cannot_pass(rows):
     with pytest.raises(ValueError):budget_evidence(POLICY,rows)
+
+
+@pytest.mark.parametrize('owner,field', [('p1/fr-1', 'provider_binding_artifact'), ('p1/cert-1', 'binding_artifact_hash')])
+def test_constructed_certificate_requires_its_producing_run_binding(aligned_graph, owner, field):
+    aligned_graph.view.set_field(owner, field, None)
+    with pytest.raises(ValueError, match='producing run'):
+        verified_claim(aligned_graph, 'p1', 'p1/c-2')
 
 
 def test_verified_claim_requires_its_own_exact_alignment_and_replay(aligned_graph):

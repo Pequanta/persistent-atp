@@ -52,8 +52,7 @@ def inspect_export(raw, final, spec, profile):
         if final.get('formal_verified') is not True or len(target['declaration_ids']) != 1:
             raise ValueError('report and latest parent admission disagree')
         proof = verified_claim(service, bundle['proof_id'], target['claim_id'],
-                               declaration_id=target['declaration_ids'][0], run_id=target['run_id'],
-                               replay_backend=attempt['provider']['backend'])
+                               declaration_id=target['declaration_ids'][0], run_id=target['run_id'])
         if not profile['independent_replay'] or proof['environment_hash'] != pin.get('environment_hash'):
             raise ValueError('parent replay environment differs from the saved profile')
         details['verified'] = proof

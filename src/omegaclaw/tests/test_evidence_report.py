@@ -1,4 +1,5 @@
 """The same retained export has one classification across reporting entrypoints."""
+import gzip
 import json
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from commit_gate.canon import canonical_json
 from omegaclaw.deployed_refinement import exported_service
 from omegaclaw.evidence_report import classify_export, main, search_metadata
 from omegaclaw.tests.test_deployed_refinement import (
-    coordinator_report, export_view, refinement_export,
+    coordinator_report, export_view, refinement_export, run_container_report,
 )
 from omegaclaw.tests.test_refinement_probe import aligned_graph
 from omegaclaw.tests.test_lemma_reuse import verified_graph
@@ -19,6 +20,30 @@ def retained(graph, outcome):
     outcome.update(revision=bundle['head'][0], event_hash=bundle['head'][1])
     final, operations = coordinator_report(outcome)
     return json.dumps(bundle).encode(), final, operations
+
+
+def test_standard_and_container_reports_accept_the_retained_workbench_mcts_parent(tmp_path, monkeypatch):
+    fixture = Path(__file__).resolve().parents[3] / 'atp-workbench/tests/fixtures/mcts-identity'
+    raw = gzip.decompress((fixture / 'export.json.gz').read_bytes())
+    submission = json.loads((fixture / 'submission.json').read_bytes())
+    final, spec = submission['report'], submission['request']['spec']
+    report = classify_export(raw, final, expected_spec=spec)
+
+    def request(url, **kwargs):
+        if '/operations/' in url:
+            return []
+        return {'formal_verified': final['formal_verified'], 'literal_target': spec['theorem'],
+                'revision': final['revision'], 'journal_hash': final['event_hash']}
+
+    exit_code, acceptance = run_container_report(tmp_path, monkeypatch, raw, final, spec, request, 'verified')
+    assert exit_code == 0 and acceptance['passed'], acceptance
+    for result in (report, acceptance['classification']):
+        assert result['export_sha256'] == final['export']['export_artifact']
+        assert result['head'] == [9, final['event_hash']]
+        assert result['formal_verified'] is True and result['mathematical_outcome'] == 'direct-proof'
+        search, = result['searches']
+        assert search['backend'] == 'mcts-actor-critic' and search['run_id'] == result['target']['run_id']
+        assert len(result['target']['certificate_ids']) == len(result['target']['replay_ids']) == 1
 
 
 def test_same_export_classifies_strict_refinement_and_reports_explicit_limits(refinement_export):
