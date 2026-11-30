@@ -1,0 +1,14 @@
+# Add after compose.full.yaml and compose.mcts.yaml for a provider on a shared bridge.
+x-provider-url: &provider-url
+  PERSISTENT_ATP_FORMAL_URL: ${PERSISTENT_ATP_FORMAL_URL:-http://api:8000}
+services:
+  binding-init:
+    environment: *provider-url
+    networks: [default, formal-provider]
+  receiver:
+    environment: *provider-url
+    networks: [default, formal-provider]
+networks:
+  formal-provider:
+    external: true
+    name: ${PERSISTENT_ATP_FORMAL_NETWORK:?set the external Docker network name}

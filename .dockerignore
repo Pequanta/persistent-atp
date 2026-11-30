@@ -6,6 +6,7 @@
 !compose.yaml
 !compose.full.yaml
 !compose.mcts.yaml
+!compose.mcts-network.yaml
 !src/
 !src/**
 !schemas/

@@ -17,7 +17,7 @@ from commit_gate.canon import canonical_json, content_hash
 from commit_gate.ops import AddEdge, UpsertNode
 from commit_gate.proposal import Proposal
 from context_compiler.contracts import FormalExecutionLimits
-from context_compiler.formal import CheckpointPolicy, PremiseAccessibility
+from context_compiler.formal import CheckpointPolicy, ModelBundle, PremiseAccessibility
 from context_compiler.formal_runtime import FormalLeaseCompiler, FormalRuntimeConfig
 from mathproof.formal_v2 import MANIFEST_HASH, deployment_resolution
 from mathproof.maths_ai_http import MathsAIAPIError as FormalV2Error, MathsAIHTTPFormalATP
@@ -205,6 +205,8 @@ class FormalWorkflow:
             raise FormalV2Error('explicit formal profile is required')
         if 'source' not in deployment['inputs']:
             raise FormalV2Error('configured deployment cannot execute committed Lean source inputs')
+        if deployment['backend'] == 'mcts-actor-critic':
+            client.verify_mcts_checkpoint(deployment.get('model'))
         selected = (identity, profile, deployment)
         pin = formal_binding(selected)
         if self.config.formal_binding_path:
@@ -399,6 +401,7 @@ class FormalWorkflow:
         number = int(content_hash(operation)[7:], 16)
         run, root, checkpoint = f'{proof}/fr-{number}', f'{proof}/fs-{number}', f'{proof}/fc-{number}'
         actor = 'omega-formal-atp'
+        checkpoint_hash = selected['model']['tactic_model_artifact'] if selected['backend'] == 'mcts-actor-critic' else None
         if selection is not None:
             original = SimpleNamespace(**selection['selection_lease'])
             if (original.proof_id != proof or original.worker_class != 'formal-atp'
@@ -415,7 +418,8 @@ class FormalWorkflow:
                     'semantic_signature': content_hash(declaration.fields['lean_type']),
                     'exact_hash_scope': 'run-occurrence', 'transposition_eligible': False}
                 ops = (UpsertNode('FormalRun', run, {'status': 'searching', 'actor': actor,
-                        'environment_hash': selected['environment_hash'], 'operation_id': operation}), UpsertNode('FormalState', root, fields),
+                        'environment_hash': selected['environment_hash'], 'operation_id': operation,
+                        **({'runtime_checkpoint_sha256': checkpoint_hash} if checkpoint_hash else {})}), UpsertNode('FormalState', root, fields),
                     UpsertNode('FormalCheckpoint', checkpoint, {}),
                     AddEdge('SEARCHES', run, declaration.node_id, f'{proof}/search-{operation}'),
                     AddEdge('RAN_UNDER', run, environment.node_id, f'{proof}/env-{operation}'),
@@ -433,6 +437,8 @@ class FormalWorkflow:
             # between leasing/compiling and saving can leave only our own
             # orphaned lease; release it before recompiling the same run.
             existing = service.view.node(run)
+            if existing.fields.get('runtime_checkpoint_sha256', checkpoint_hash) != checkpoint_hash:
+                raise FormalV2Error('prepared run belongs to a different MCTS checkpoint', code='FORMAL_DEPLOYMENT_DRIFT')
             if (existing.fields.get('actor') != actor or existing.fields.get('provider_binding_artifact')
                     or selection is not None and existing.fields.get('operation_id') != operation):
                 raise FormalV2Error('formal run already belongs to another execution')
@@ -450,7 +456,8 @@ class FormalWorkflow:
             config = FormalRuntimeConfig(FormalExecutionLimits(min(budget['max_steps'], self.config.max_steps, ceiling['max_steps']),
                 min(budget['wall_clock_ms'], self.config.wall_clock_ms, ceiling['wall_clock_ms'])), PremiseAccessibility(frozenset()),
                 CheckpointPolicy(10), 'formal-v2', protocol_version=2, kernel_id=claim,
-                backend={'name': selected['backend'], 'profile': profile}, deployment_id=identity)
+                backend={'name': selected['backend'], 'profile': profile}, deployment_id=identity,
+                models=ModelBundle(tactic_model_artifact=checkpoint_hash) if checkpoint_hash else None)
             dispatch = FormalLeaseCompiler(service.view, service.store, service.artifacts, config).compile(lease)
             request = client.prepare(dispatch.worker_input)
             packet = service.artifacts.put(dispatch.packet.content.encode('utf-8'))
@@ -551,7 +558,7 @@ class FormalWorkflow:
                     client.formal_search_start(state['request'])  # Same idempotent start only.
                     snapshot, canonical = client.cached_evidence(run)
                 except FormalV2Error as start_error:
-                    if start_error.code == 'FORMAL_DEPLOYMENT_DRIFT':
+                    if start_error.code in {'FORMAL_DEPLOYMENT_DRIFT', 'MCTS_IDENTITY_UNAVAILABLE'}:
                         raise
                     if (start_error.status_code is None or start_error.status_code >= 500) and time.time() < state['deadline']:
                         time.sleep(self.config.poll_seconds)

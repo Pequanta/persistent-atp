@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 
-import pytest
+from tempfile import TemporaryDirectory
+from unittest import TestCase, main
+from unittest.mock import patch
 
 from alignment.llm_client import MockLLMClient
 from omegaclaw.deployed_refinement import exported_service
@@ -14,24 +16,35 @@ from omegaclaw.intake_runtime import IntakeConfig
 from omegaclaw.service import OperationService
 
 
-@pytest.mark.parametrize('backend,deployment,profile,url_variable', [
-    ('accepted-gnn', 'constructed', 'constructed-best-first-v1', 'ATP_TEST_GNN_URL'),
-    ('mcts-actor-critic', 'mcts-source-aware', 'puct', 'ATP_TEST_MCTS_URL'),
-])
-def test_managed_exhaustion_and_export(tmp_path, monkeypatch, backend, deployment, profile, url_variable):
-    url = os.environ.get(url_variable)
-    if not url:
-        pytest.skip(f'set {url_variable} to run live formal acceptance')
-    install = tmp_path / 'installation'
-    monkeypatch.setenv('PERSISTENT_ATP_FORMAL_URL', url)
-    monkeypatch.setenv('PERSISTENT_ATP_FORMAL_DEPLOYMENT', deployment)
-    monkeypatch.setenv('PERSISTENT_ATP_FORMAL_PROFILE', profile)
-    monkeypatch.setenv('PERSISTENT_ATP_INTAKE_LEMMA_REUSE', 'disabled')
-    assert initialize(['init-binding', '--installation', str(install)]) == 0
-    binding = install / 'formal-binding.json'
-    pin = json.loads(binding.read_bytes())
-    monkeypatch.setenv('PERSISTENT_ATP_FORMAL_BINDING', str(binding))
-    monkeypatch.setenv('PERSISTENT_ATP_FORMAL_MAX_STEPS', '2')
+class ManagedExhaustion(TestCase):
+    def test_gnn(self):
+        self.exercise('accepted-gnn', 'constructed', 'constructed-best-first-v1', 'ATP_TEST_GNN_URL')
+
+    def test_mcts(self):
+        self.exercise('mcts-actor-critic', 'mcts-source-aware', 'puct', 'ATP_TEST_MCTS_URL')
+
+    def exercise(self, backend, deployment, profile, url_variable):
+        url = os.environ.get(url_variable)
+        if not url:
+            self.skipTest(f'set {url_variable} to run live formal acceptance')
+        settings = {'PERSISTENT_ATP_FORMAL_URL': url, 'PERSISTENT_ATP_FORMAL_DEPLOYMENT': deployment,
+            'PERSISTENT_ATP_FORMAL_PROFILE': profile, 'PERSISTENT_ATP_INTAKE_LEMMA_REUSE': 'disabled',
+            'PERSISTENT_ATP_FORMAL_MAX_STEPS': '2'}
+        with TemporaryDirectory() as directory, patch.dict(os.environ, settings):
+            root = Path(directory)
+            existing = os.environ.get('ATP_TEST_FORMAL_BINDING')
+            if existing:
+                binding = Path(existing)
+            else:
+                install = root / 'installation'
+                self.assertEqual(initialize(['init-binding', '--installation', str(install)]), 0)
+                binding = install / 'formal-binding.json'
+            pin = json.loads(binding.read_bytes())
+            with patch.dict(os.environ, PERSISTENT_ATP_FORMAL_BINDING=str(binding)):
+                _managed_cycle(root, backend, deployment, profile, pin)
+
+
+def _managed_cycle(tmp_path, backend, deployment, profile, pin):
     statement = ('Every nonzero real function satisfying f(x² + y) = f(x)² + f(y) '
                  'for all real x, y is the identity.')
     spec = {'theorem': statement, 'definitions': {'nonzero': 'there exists a with f(a) ≠ 0'},
@@ -46,7 +59,11 @@ def test_managed_exhaustion_and_export(tmp_path, monkeypatch, backend, deploymen
         'selected_definitions_match': True, 'implication_to_target_explicit': True,
         'universe_assumptions': [], 'typeclass_assumptions': [], 'classical_assumptions': [],
         'constructive_assumptions': [], 'reasoning': 'Both hypotheses imply the pointwise conclusion.'}])
-    monkeypatch.setattr(IntakeConfig, 'llm', lambda self: llm)
+    with patch.object(IntakeConfig, 'llm', return_value=llm):
+        _exercise_receiver(tmp_path, backend, deployment, profile, pin, spec)
+
+
+def _exercise_receiver(tmp_path, backend, deployment, profile, pin, spec):
     service = OperationService(tmp_path / 'receiver', formal_config=FormalProviderConfig.from_environment(),
         intake_config=IntakeConfig('DeepSeek', 'leanprover/lean4:v4.10.0-rc1', imports=('Init','Mathlib')))
     def submit(operation, **arguments):
@@ -75,10 +92,12 @@ def test_managed_exhaustion_and_export(tmp_path, monkeypatch, backend, deploymen
         content = offline.artifacts.get(packet.dst_id).decode()
         assert obs['summary_artifact'] in content
         if backend == 'mcts-actor-critic':
+            assert trace['runtime_checkpoint_sha256'] == pin['model']['tactic_model_artifact']
             assert 'individual-tactic-outcomes-unavailable' in content
             assert 'no attempts recorded' not in content
             assert obs['outcome']['search'] and obs['examples'] == []
         else:
+            assert 'runtime_checkpoint_sha256' not in trace
             assert obs['examples'] and obs['outcome']['trials'] == 2
         if os.environ.get('ATP_TEST_FORMAL_EVIDENCE'):
             dest = Path(os.environ['ATP_TEST_FORMAL_EVIDENCE']) / deployment / proof
@@ -88,3 +107,7 @@ def test_managed_exhaustion_and_export(tmp_path, monkeypatch, backend, deploymen
             (dest / 'trace.json').write_text(json.dumps(trace, indent=2))
     finally:
         service.close()
+
+
+if __name__ == '__main__':
+    main()

@@ -9,6 +9,8 @@ import time
 import urllib.error
 import urllib.request
 
+from mathproof.maths_ai_http import MathsAIAPIError
+
 from .cli import load_config, service_token
 from .provisioning import initialize_receiver, initialize_binding
 
@@ -126,6 +128,9 @@ def main(argv=None):
             result = reference_acceptance(args.url, args.config, args.output)
         print(json.dumps(result, sort_keys=True))
         return 0
+    except MathsAIAPIError as error:
+        print(json.dumps({'passed': False, 'error': error.code or 'FORMAL_PROVIDER_ERROR'}), file=sys.stderr)
+        return 1
     except (OSError, ValueError, AssertionError, urllib.error.URLError) as error:
         print(json.dumps({'passed': False, 'error': type(error).__name__}), file=sys.stderr)
         return 1

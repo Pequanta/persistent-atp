@@ -106,6 +106,8 @@ def setup_adapter(kind='goal', backend='mcts-actor-critic'):
     local.blobs.update(remote.blobs if kind == 'source' else {})
     atp = MathsAIHTTPFormalATP('http://localhost:8000', artifacts=local)
     def call(method, path, payload=None, **kwargs):
+        if path == '/ready':
+            return {'ready': True, 'provenance': {'checkpoint_sha256': 'a' * 64}}
         if path == '/formal-capabilities':
             return deepcopy(caps)
         if path == '/formal-artifacts':
@@ -248,11 +250,11 @@ def test_removed_field_and_legacy_request_are_refused():
 
 def test_source_is_never_changed_to_goal():
     atp, request, *_ = setup_adapter('source')
-    with patch.object(atp, 'formal_capabilities', return_value=example('01-capabilities')['response']['body']), patch.object(atp, '_call') as call:
+    with patch.object(atp, 'formal_capabilities', return_value=example('01-capabilities')['response']['body']), patch.object(atp, '_call', return_value={'ready': True, 'provenance': {'checkpoint_sha256': 'a'*64}}) as call:
         atp.artifacts.blobs.clear()
         with pytest.raises(MathsAIAPIError):
             atp.formal_search_start(request)
-        call.assert_not_called()
+        call.assert_called_once_with('GET', '/ready')
 
 
 def test_capabilities_block_unsupported_backend_input_and_environment():
@@ -295,11 +297,16 @@ def test_retry_and_cancel_from_recorded_examples_without_frontier_claim():
     second = example('12-retry')['response']['body']
     second['request_digest'] = first['request_digest']
     atp._requests[original['run_id']] = original
-    with patch.object(atp, '_evidence'), patch.object(atp, '_call', side_effect=[first, second]) as calls:
+    with patch.object(atp, '_evidence'), patch.object(atp, '_call', side_effect=[first, {'ready': True, 'provenance': {'checkpoint_sha256': 'a'*64}}, second]) as calls:
         result = atp.formal_search_resume(original['run_id'])
     assert result['disposition'] == 'searching'
     assert result['provider']['budget']['remaining_steps'] == 20
     assert calls.call_args_list[-1].args[1].endswith('/retry')
+    with patch.object(atp, '_call', return_value={'ready': True, 'provenance': {'checkpoint_sha256': 'b' * 64}}) as calls:
+        with pytest.raises(MathsAIAPIError) as drift:
+            atp.formal_search_retry(original['run_id'])
+    assert drift.value.code == 'FORMAL_DEPLOYMENT_DRIFT'
+    calls.assert_called_once_with('GET', '/ready')
     with pytest.raises(MathsAIAPIError):
         atp.formal_search_resume(original['run_id'], {'max_steps':1000})
     cancel = example('16-cancel')['response']['body']
@@ -324,6 +331,7 @@ def test_real_http_transport_uses_binary_artifacts_and_v2_routes():
             calls.append((self.command, self.path, data))
             headers = {}
             if self.path == '/formal-capabilities': body, status = canonical_json(caps), 200
+            elif self.path == '/ready': body, status = canonical_json({'ready': True, 'provenance': {'checkpoint_sha256': 'a'*64}}), 200
             elif self.path == '/formal-artifacts': body, status = canonical_json({'protocol_version':2,'artifact_hash':address(data)}), 201
             elif self.path.startswith('/formal-artifacts/'):
                 digest = self.path.split('/formal-artifacts/')[1]
@@ -507,4 +515,36 @@ def test_changed_model_after_selection_fails_before_search_dispatch():
         with pytest.raises(MathsAIAPIError, match='deployment changed') as error:
             client.formal_search_start(request)
     assert error.value.code == 'FORMAL_DEPLOYMENT_DRIFT'
-    send.assert_called_once_with('GET', '/formal-capabilities')
+    assert [c.args for c in send.call_args_list] == [('GET', '/formal-capabilities'), ('GET', '/ready')]
+
+
+@pytest.mark.parametrize('model,readiness,code', [
+    ({}, None, 'MCTS_IDENTITY_UNAVAILABLE'),
+    ({'tactic_model_artifact': 'bad'}, None, 'MCTS_IDENTITY_UNAVAILABLE'),
+    (None, {}, 'MCTS_IDENTITY_UNAVAILABLE'),
+    (None, {'ready': False, 'provenance': {'checkpoint_sha256': 'a'*64}}, 'MCTS_IDENTITY_UNAVAILABLE'),
+    (None, {'ready': True, 'backends': {'mcts-actor-critic': {'ready': False}},
+            'provenance': {'checkpoint_sha256': 'a'*64}}, 'MCTS_IDENTITY_UNAVAILABLE'),
+    (None, {'ready': True, 'provenance': {'checkpoint_sha256': 'malformed'}}, 'MCTS_IDENTITY_UNAVAILABLE'),
+    (None, {'ready': True, 'provenance': {'checkpoint_sha256': 'b'*64}}, 'FORMAL_DEPLOYMENT_DRIFT'),
+    (None, None, 'MCTS_IDENTITY_UNAVAILABLE'),
+])
+def test_mcts_bad_preflight_issues_no_mutations(model, readiness, code):
+    client, request, _, _, _, call, _ = setup_adapter('source')
+    def get(method, path, *args, **kwargs):
+        assert method == 'GET'
+        if path == '/formal-capabilities':
+            caps = call(method, path)
+            if model is not None:
+                caps['deployments']['mcts-example']['model'] = model
+            return caps
+        assert path == '/ready'
+        if readiness is None:
+            raise MathsAIAPIError('unavailable', status_code=503)
+        return readiness
+
+    with patch.object(client, '_call', side_effect=get), patch.object(client, 'upload_artifact') as upload:
+        with pytest.raises(MathsAIAPIError) as error:
+            client.formal_search_start(request)
+    upload.assert_not_called()
+    assert error.value.code == code

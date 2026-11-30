@@ -220,9 +220,39 @@ The overlay selects `mcts-source-aware` / `puct`, skips the bundled GNN
 provider and asset download, and disables verified lemma reuse. Binding
 initialization and the receiver use the same `PERSISTENT_ATP_FORMAL_URL`,
 `PERSISTENT_ATP_FORMAL_DEPLOYMENT`, and `PERSISTENT_ATP_FORMAL_PROFILE`.
-Unset old overrides before switching. To use a shared Docker network, attach
-both receiver and binding-init to it and set the URL to the provider's service
-address. A host receiver can use `http://127.0.0.1:8000`.
+Unset old overrides before switching. A host receiver can use
+`http://127.0.0.1:8000`.
+
+For a provider that publishes its host port on loopback, use the shared-network
+overlay. Set the name of the provider's existing Docker bridge and its DNS alias.
+The upstream service must set `MATHS_AI_FORMAL_DEPLOYMENTS` to its mounted MCTS
+registry. Both receiver and binding-init join the external bridge and keep their
+project network for internal services.
+
+```bash
+export PERSISTENT_ATP_FORMAL_NETWORK=mathematics-ai-atp_maths_ai_network
+export PERSISTENT_ATP_FORMAL_URL=http://api:8000
+compose=(docker compose -p atp-mcts -f compose.full.yaml -f compose.mcts.yaml -f compose.mcts-network.yaml)
+"${compose[@]}" up -d --wait receiver
+```
+
+To check the pre-existing installation pin from inside the receiver container,
+run the two-step managed search with controlled intake and the real provider:
+
+```bash
+"${compose[@]}" run --no-deps --rm -T --entrypoint python \
+  -v "$PWD/src/omegaclaw/tests/test_dual_formal_search.py:/tmp/managed_search.py:ro" \
+  -e ATP_TEST_MCTS_URL="$PERSISTENT_ATP_FORMAL_URL" \
+  -e ATP_TEST_FORMAL_BINDING=/installation/formal-binding.json \
+  receiver /tmp/managed_search.py ManagedExhaustion.test_mcts -v
+```
+
+MCTS preflight compares the canonical `model.tactic_model_artifact` with
+`GET /ready` runtime provenance before binding and again before dispatch.
+The managed request asserts the checked digest. New exports retain it as
+`runtime_checkpoint_sha256`. Historical exports can be read offline without
+contacting the provider. The provider remains responsible for worker changes
+after preflight.
 
 Initialization persists the advertised backend, environment hash, model and
 profile configuration in `formal-binding.json`. A changed pin requires a fresh

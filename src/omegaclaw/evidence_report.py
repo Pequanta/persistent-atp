@@ -47,6 +47,12 @@ def search_metadata(service, proof):
             snapshot = binding['snapshot']
             resolved = snapshot['resolved']
             row.update({k: resolved.get(k) for k in ('deployment_id', 'profile', 'backend', 'profile_config_hash', 'model', 'environment_hash')})
+            measured = run.fields.get('runtime_checkpoint_sha256')
+            if measured is not None:
+                requested = (binding['request'].get('model_bundle') or {}).get('tactic_model_artifact')
+                if measured != requested or measured != (resolved.get('model') or {}).get('tactic_model_artifact'):
+                    raise ValueError('MCTS checkpoint observation differs from the admitted request or resolved model')
+                row['runtime_checkpoint_sha256'] = measured
             row['metadata_incomplete'] = any(row.get(k) is None for k in ('profile', 'profile_config_hash', 'model', 'environment_hash'))
             row['legacy_summary_profiles'] = []
             for artifact in (snapshot.get('result') or {}).get('artifacts', []):

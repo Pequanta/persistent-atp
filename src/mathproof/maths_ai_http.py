@@ -117,6 +117,29 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             raise MathsAIAPIError("provider does not support the pinned v2 schemas")
         return body
 
+    def verify_mcts_checkpoint(self, model):
+        """Check the advertised checkpoint against the active worker before dispatch."""
+        advertised = model.get('tactic_model_artifact') if isinstance(model, dict) else None
+        if not isinstance(advertised, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', advertised):
+            raise MathsAIAPIError('MCTS deployment lacks a valid checkpoint digest', code='MCTS_IDENTITY_UNAVAILABLE')
+        try:
+            ready = self._call('GET', '/ready')
+        except MathsAIAPIError as error:
+            raise MathsAIAPIError('MCTS readiness could not be verified', code='MCTS_IDENTITY_UNAVAILABLE') from error
+        provenance = ready.get('provenance')
+        digest = provenance.get('checkpoint_sha256') if isinstance(provenance, dict) else None
+        backends = ready.get('backends', {})
+        mcts = backends.get('mcts-actor-critic', {}) if isinstance(backends, dict) else None
+        if (ready.get('ready') is not True or not isinstance(mcts, dict)
+                or mcts.get('ready', True) is not True or not isinstance(digest, str)):
+            raise MathsAIAPIError('MCTS worker is unready or lacks checkpoint provenance', code='MCTS_IDENTITY_UNAVAILABLE')
+        digest = digest.lower().removeprefix('sha256:')
+        if not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise MathsAIAPIError('MCTS worker reported an invalid checkpoint digest', code='MCTS_IDENTITY_UNAVAILABLE')
+        if advertised != 'sha256:' + digest:
+            raise MathsAIAPIError('loaded MCTS checkpoint differs from the advertised model', code='FORMAL_DEPLOYMENT_DRIFT')
+        return advertised
+
     def _local_bytes(self, digest):
         try:
             raw = self.artifacts.get(digest)
@@ -207,6 +230,11 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             raise MathsAIAPIError("deployment does not support the selected profile")
         if backend["name"] == "accepted-gnn" and request["input"].get("universe_levels"):
             raise MathsAIAPIError("accepted-gnn does not support universe-polymorphic goals")
+        if deployment["backend"] == "mcts-actor-critic":
+            checkpoint = self.verify_mcts_checkpoint(deployment.get("model"))
+            asserted = (request.get("model_bundle") or {}).get("tactic_model_artifact")
+            if asserted is not None and asserted != checkpoint:
+                raise MathsAIAPIError("requested MCTS checkpoint differs from the loaded model", code="FORMAL_DEPLOYMENT_DRIFT")
         if self.expected_resolution is not None:
             self._check_resolution(deployment_resolution(deployment_id, backend["profile"], deployment))
         return request, deployment
@@ -227,6 +255,8 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
                 raise MathsAIAPIError(f"run {key} mismatch")
         resolved = snapshot["resolved"]
         self._check_resolution(resolved)
+        if deployment and deployment['backend'] == 'mcts-actor-critic' and resolved['model'] != deployment['model']:
+            raise MathsAIAPIError('admitted MCTS model differs from preflight', code='FORMAL_DEPLOYMENT_DRIFT')
         for assertion in (request.get("model_bundle"), request.get("corpus_manifest")):
             if assertion and any(value is not None and resolved["model"].get(key) != value for key, value in assertion.items()):
                 raise MathsAIAPIError("provider changed asserted model or corpus")
@@ -475,9 +505,7 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
         retryable = not (snapshot.get("disposition") in {"invalid-request", "environment-error"}
                          and snapshot.get("input_artifact_hash") is None)
         if retryable and snapshot["status"] in {"finished", "interrupted"} and snapshot["budget"]["remaining_steps"] > 0 and not (snapshot.get("result") or {}).get("certificate"):
-            snapshot = self._call("POST", "/formal-search/" + quote(run_id, safe="/") + "/retry",
-                                  {}, expected_statuses=frozenset({202}))
-            return self._translate(snapshot, request)
+            return self.formal_search_retry(run_id)
         return result
 
     def formal_search_cancel(self, run_id):
@@ -626,6 +654,11 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
 
     def formal_search_retry(self, run_id):
         request = self._known(run_id)
+        if run_id not in self._snapshots:
+            self.formal_search_status(run_id)
+        resolved = self._snapshots[run_id]["resolved"]
+        if resolved['backend'] == 'mcts-actor-critic':
+            self.verify_mcts_checkpoint(resolved.get('model'))
         snapshot = self._call("POST", "/formal-search/" + quote(run_id, safe="/") + "/retry",
                               {}, expected_statuses=frozenset({202}))
         return self._translate(snapshot, request)

@@ -57,7 +57,7 @@ def test_binding_validates_existing_files_and_preserves_original_on_drift(tmp_pa
     assert (tmp_path / 'reuse-environment.json').read_bytes() == original
 
 
-def test_external_search_binding_drift_reuse_and_wrong_selector_fail_before_dispatch(tmp_path):
+def test_external_search_binding_drift_reuse_and_wrong_selector_fail_before_dispatch(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from dataclasses import replace
     from omegaclaw.formal_runtime import FormalProviderConfig, FormalWorkflow, FormalV2Error
@@ -69,13 +69,27 @@ def test_external_search_binding_drift_reuse_and_wrong_selector_fail_before_disp
         'profiles': {'puct': {}}, 'profile_config_hashes': {'puct': 'sha256:' + '2' * 64},
         'model': {'tactic_model_artifact': 'sha256:' + '3' * 64}}
     caps = {'deployments': {name: advertised}, 'default': {'deployment_id': name, 'profile': 'puct'}}
-    client = SimpleNamespace(formal_capabilities=lambda: caps)
     intake = SimpleNamespace(config=SimpleNamespace(lemma_reuse='disabled'))
     config = FormalProviderConfig('http://provider', deployment_id=name, profile='puct')
     workflow = FormalWorkflow(SimpleNamespace(intake=intake), config)
+    client = workflow.client()
+    monkeypatch.setattr(client, 'formal_capabilities', lambda: caps)
+    provenance = {'checkpoint_sha256': '4' * 64}
+    monkeypatch.setattr(client, '_call', lambda method, path: {'ready': True, 'provenance': provenance})
+    path = tmp_path / 'formal-binding.json'
+    with pytest.raises(FormalV2Error) as mismatch:
+        pin_formal_binding(tmp_path, workflow.deployment(client))
+    assert mismatch.value.code == 'FORMAL_DEPLOYMENT_DRIFT' and not path.exists()
+    provenance['checkpoint_sha256'] = '3' * 64
     original = pin_formal_binding(tmp_path, workflow.deployment(client))
     workflow.config = replace(config, formal_binding_path=str(tmp_path / 'formal-binding.json'))
     assert pin_formal_binding(tmp_path, workflow.deployment(client)) == original
+    saved = path.read_bytes()
+    provenance['checkpoint_sha256'] = '4' * 64
+    with pytest.raises(FormalV2Error) as mismatch:
+        pin_formal_binding(tmp_path, workflow.deployment(client))
+    assert mismatch.value.code == 'FORMAL_DEPLOYMENT_DRIFT' and path.read_bytes() == saved
+    provenance['checkpoint_sha256'] = '3' * 64
     intake.config.lemma_reuse = 'simp-prefix'
     with pytest.raises(FormalV2Error, match='reuse is unqualified'):
         workflow.deployment(client)
