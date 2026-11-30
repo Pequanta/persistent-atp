@@ -17,7 +17,59 @@ PHASES = {'initial': ('proof-cycle','initial'), 'research': ('lemma-bridge',None
     'refine': ('parent-refine','parent'), 'report': ('proof-audit',None)}
 
 
-def verified_claim(service, proof, claim_id, *, declaration_id=None, run_id=None):
+def _mcts_certificate(service, cert, certificate, manifest, proof, claim, declaration):
+    from mathproof.formal_v2 import without_nulls
+    from mathproof.maths_ai_http import MathsAIAPIError, check_certificate_binding
+
+    fields = cert.fields
+    run = _node(service, fields['producer_run_id'], 'FormalRun')
+    binding = json.loads(_artifact(service, fields['binding_artifact_hash']))
+    request, snapshot = binding['request'], binding['snapshot']
+    result = snapshot['result']
+    native = certificate['artifact']
+    statement = manifest.get('statement')
+    if (binding.get('format') != 'persistent-atp-formal-v2-binding-v1'
+            or fields['binding_artifact_hash'] != run.fields.get('provider_binding_artifact')
+            or fields.get('actor') != run.fields.get('actor')
+            or not any(e.dst_id == cert.node_id for e in service.view.edges_from(run.node_id, 'PRODUCED_CERTIFICATE'))):
+        raise ValueError('MCTS certificate lacks its producing parent run')
+    if (request['proof_id'] != proof or request['claim_id'] != claim.node_id
+            or request['formal_declaration_id'] != declaration.node_id or request['input'] != manifest['input']
+            or request['run_id'] != run.node_id or request['environment_id'] != manifest['environment_id']
+            or request['environment_hash'] != fields['environment_hash']
+            or content_hash(without_nulls(request)) != fields['request_digest']
+            or request['backend']['name'] != 'mcts-actor-critic'):
+        raise ValueError('MCTS certificate differs from the saved parent request')
+    if (result != json.loads(_artifact(service, run.fields['provider_result_artifact']))
+            or result['disposition'] != 'proved-pending-replay' or result['protocol_version'] != 2
+            or result['proof_id'] != proof or result['declaration_id'] != declaration.node_id
+            or result['run_id'] != run.node_id or result['backend']['name'] != request['backend']['name']
+            or result['attempts'] != snapshot['attempts'] or result['attempts'] != run.fields.get('provider_attempt')
+            or result['certificate']['artifact_hash'] != fields['artifact_hash']
+            or result['certificate']['producer_run_id'] != run.node_id
+            or result['environment_hash'] != fields['environment_hash']
+            or run.fields['environment_hash'] != fields['environment_hash']
+            or any(any(record[k] != fields[k] for record in (result, run.fields, snapshot))
+                   for k in ('input_artifact_hash', 'source_artifact_hash', 'request_digest'))):
+        raise ValueError('MCTS certificate differs from the retained parent search result')
+    if (manifest['source_origin'] != 'caller-artifact' or result['source_origin'] != manifest['source_origin']
+            or not isinstance(statement, dict) or not statement.get('expression')
+            or not statement.get('fingerprint') or native['statement'] != statement):
+        raise ValueError('MCTS certificate differs from the admitted parent statement')
+    try:
+        check_certificate_binding(certificate, result, request)
+    except MathsAIAPIError as exc:
+        raise ValueError(str(exc)) from exc
+    receipt = native['receipt']
+    if (receipt.get('identity') != 'lean-expr-digest-v1'
+            or any(not isinstance(receipt.get(k), str) or not receipt[k] for k in ('root_type', 'proof', 'environment', 'lean'))
+            or receipt['environment'] != native['environment']['trusted_environment']
+            or receipt['lean'] != native['environment']['lean']):
+        raise ValueError('MCTS certificate lacks its native kernel receipt')
+    return receipt
+
+
+def verified_claim(service, proof, claim_id, *, declaration_id=None, run_id=None, replay_backend='accepted-gnn'):
     claim=_node(service,claim_id,'Claim')
     if claim.fields.get('status')!='lean-verified':raise ValueError('claim is not Lean verified')
     for edge in service.view.edges_from(claim_id,'PROVED_BY'):
@@ -38,13 +90,17 @@ def verified_claim(service, proof, claim_id, *, declaration_id=None, run_id=None
         certificate=json.loads(_artifact(service,fields['artifact_hash']))
         manifest=json.loads(_artifact(service,fields['input_artifact_hash']))
         if (manifest.get('format')!='maths-ai-formal-input-v1'
-                or certificate.get('format')!='maths-ai-accepted-certificate-v1'
                 or manifest.get('kind')!='source' or manifest.get('source_artifact_hash')!=fields['source_artifact_hash']
                 or manifest.get('environment_hash')!=fields['environment_hash']
                 or manifest.get('input')!={'kind':'source','artifact_hash':fields['source_artifact_hash'],
-                    'declaration':fields['source_declaration'],'starting_state':'binders-introduced'}
-                or manifest.get('statement')!=certificate.get('statement')
-                or manifest.get('native_target')!=certificate.get('native_target')):
+                    'declaration':fields['source_declaration'],'starting_state':'binders-introduced'}):
+            raise ValueError('certificate and admitted source input differ')
+        mcts = replay_backend == 'mcts-actor-critic'
+        if mcts:
+            kernel = _mcts_certificate(service, cert, certificate, manifest, proof, claim, declaration)
+        elif (replay_backend != 'accepted-gnn' or certificate.get('format') != 'maths-ai-accepted-certificate-v1'
+                or manifest.get('statement') != certificate.get('statement')
+                or manifest.get('native_target') != certificate.get('native_target')):
             raise ValueError('certificate and admitted source input differ')
         # Creation retains the original JSON bytes. Alignment hashes the parsed
         # spec canonically, so insignificant JSON formatting may change its hash.
@@ -80,16 +136,33 @@ def verified_claim(service, proof, claim_id, *, declaration_id=None, run_id=None
                     or receipt.get('certificate_hash')!=fields['artifact_hash']
                     or any(r.get(k)!=fields[k] or receipt.get(k)!=fields[k]
                         for k in ('environment_hash','source_artifact_hash','input_artifact_hash'))
-                    or cost.get('session')!='fresh-native-compilation' or cost.get('sorry_detected') is not False
-                    or audit.get('status')!='passed' or audit.get('exit_code')!=0
-                    or audit.get('forbidden_axioms')!=[] or not isinstance(audit.get('source'),str)
-                    or not audit['source'].strip()):
+                    or cost.get('sorry_detected') is not False):
                 raise ValueError('claim replay is missing, inconsistent or not independent')
+            if mcts:
+                from mathproof.formal_v2 import validate
+                axioms = cost.get('axioms')
+                if (validate('formal-replay-attestation', receipt) or receipt.get('reason') is not None
+                        or r.get('attestation_artifact_hash') != r['receipt_artifact']
+                        or r.get('request_digest') != fields['request_digest']
+                        or receipt.get('backend') != replay_backend or receipt.get('source_origin') != 'caller-artifact'
+                        or cost.get('receipt_identity') != kernel['identity']
+                        or not isinstance(axioms, list) or not all(isinstance(a, str) for a in axioms)
+                        or axioms != kernel.get('axioms') or 'sorryAx' in axioms
+                        or [e.dst_id for e in service.view.edges_from(cert.node_id, 'CERTIFICATE_ENVIRONMENT')] != [pins[0].dst_id]
+                        or [e.dst_id for e in service.view.edges_from(replay.node_id, 'REPLAY_ENVIRONMENT')] != [pins[0].dst_id]):
+                    raise ValueError('MCTS independent replay receipt differs from the bound certificate')
+                backend_evidence = {'kernel_root_type': kernel['root_type'], 'kernel_proof': kernel['proof']}
+            else:
+                if (cost.get('session') != 'fresh-native-compilation' or audit.get('status') != 'passed'
+                        or audit.get('exit_code') != 0 or audit.get('forbidden_axioms') != []
+                        or not isinstance(audit.get('source'), str) or not audit['source'].strip()):
+                    raise ValueError('claim replay is missing, inconsistent or not independent')
+                backend_evidence = {'native_source_hash': 'sha256:' + hashlib.sha256(audit['source'].encode()).hexdigest()}
             return {'claim_id':claim_id,'certificate_id':cert.node_id,'declaration_id':declaration.node_id,
                 'replay_id':replay.node_id,'receipt_artifact':r['receipt_artifact'],'alignments':aligned,
                 'environment_hash':fields['environment_hash'],'source_artifact_hash':fields['source_artifact_hash'],
                 'certificate_hash':fields['artifact_hash'],'lean_name':declaration.fields['lean_name'],
-                'native_source_hash':'sha256:'+hashlib.sha256(audit['source'].encode()).hexdigest()}
+                'replay_actor':r['actor'], **backend_evidence}
     raise ValueError('verified claim has no bound independent replay')
 
 

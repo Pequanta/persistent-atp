@@ -43,6 +43,18 @@ def _check(schema, body):
     return body
 
 
+def check_certificate_binding(cert, result, request):
+    """Validate the formal-v2 certificate envelope from live or retained evidence."""
+    expected_format = "maths-ai-mcts-certificate-v1" if result["backend"]["name"] == "mcts-actor-critic" else "maths-ai-accepted-certificate-v1"
+    for key, expected in (("format", expected_format), ("run_id", request["run_id"]),
+                          ("attempt", result["attempts"]), ("backend", result["backend"]["name"]),
+                          ("input_artifact_hash", result["input_artifact_hash"]),
+                          ("source_artifact_hash", result["source_artifact_hash"]),
+                          ("environment_hash", request["environment_hash"])):
+        if cert.get(key) != expected:
+            raise MathsAIAPIError(f"certificate artifact {key} mismatch")
+
+
 class MathsAIHTTPFormalATP(FormalATPAdapter):
     """A v2 service client with verified local copies of provider artifacts."""
 
@@ -351,14 +363,7 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             load(result["source_artifact_hash"])
         if result.get("certificate"):
             cert = self._json_artifact(load(result["certificate"]["artifact_hash"]))
-            expected_format = "maths-ai-mcts-certificate-v1" if result["backend"]["name"] == "mcts-actor-critic" else "maths-ai-accepted-certificate-v1"
-            for key, expected in (("format", expected_format), ("run_id", request["run_id"]),
-                                  ("attempt", result["attempts"]), ("backend", result["backend"]["name"]),
-                                  ("input_artifact_hash", result["input_artifact_hash"]),
-                                  ("source_artifact_hash", result["source_artifact_hash"]),
-                                  ("environment_hash", request["environment_hash"])):
-                if cert.get(key) != expected:
-                    raise MathsAIAPIError(f"certificate artifact {key} mismatch")
+            check_certificate_binding(cert, result, request)
 
     @staticmethod
     def _scope_graph(result, request, attempt):

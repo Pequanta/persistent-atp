@@ -46,13 +46,14 @@ def inspect_export(raw, final, spec, profile):
     if attempt and (not profile['native_search'] or any(
             attempt['provider'].get(k) != v for k, v in pin.items() if k != 'format')):
         raise ValueError('parent search differs from the saved provider binding')
-    details = {'target': target, 'attempt': attempt, 'replays': [
+    details = {'revision': bundle['head'][0], 'target': target, 'attempt': attempt, 'replays': [
         service.view.node(key).fields.get('status') for key in target['replay_ids']]}
     if target['stopped_stage'] in {None, 'settlement'}:
         if final.get('formal_verified') is not True or len(target['declaration_ids']) != 1:
             raise ValueError('report and latest parent admission disagree')
         proof = verified_claim(service, bundle['proof_id'], target['claim_id'],
-                               declaration_id=target['declaration_ids'][0], run_id=target['run_id'])
+                               declaration_id=target['declaration_ids'][0], run_id=target['run_id'],
+                               replay_backend=attempt['provider']['backend'])
         if not profile['independent_replay'] or proof['environment_hash'] != pin.get('environment_hash'):
             raise ValueError('parent replay environment differs from the saved profile')
         details['verified'] = proof
