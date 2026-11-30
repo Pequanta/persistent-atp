@@ -9,13 +9,16 @@ under its own proof id. Every atom carries its proof and every query is scoped
 to one, which is what keeps these tests from seeing each other's writes.
 """
 
+import json
 import unittest
+from pathlib import Path
+from unittest.mock import Mock
 
 from commit_gate.apply import apply_ops
 from commit_gate.ops import AddEdge, RemoveEdge, SetField, UpsertNode
 from commit_gate.state import GraphView, MemoryView, ReadView, WriteView
 from mork.atoms import edge_atoms
-from mork.backend.ffi import MorkSpace, MorkUnavailable
+from mork.backend.ffi import MalformedAtom, MorkSpace, MorkUnavailable, check_balanced
 from mork.backend.view import MorkView, decode, encode, tokens
 from mork.projector.core import extract_local_id, extract_proof_id
 
@@ -69,6 +72,39 @@ class TestCodec(unittest.TestCase):
     def test_unparseable_token_falls_back_to_itself(self):
         self.assertEqual(decode("bare-symbol"), "bare-symbol")
 
+    def test_chunk_group_boundaries_and_legacy_encoding(self):
+        # Each quoted ASCII leaf carries 46 bytes. The two quotes in the
+        # serialized JSON string use four escaped bytes between them.
+        for leaf_count, depth in [(61, 1), (62, 1), (63, 2), (62 * 62 + 1, 3)]:
+            with self.subTest(leaf_count=leaf_count):
+                value = "x" * (46 * leaf_count - 4)
+                encoded = encode(value)
+                check_balanced(encoded)
+                self.assertEqual(decode(encoded), value)
+                level = [encoded]
+                for _ in range(depth):
+                    children = []
+                    for group in level:
+                        marker, *parts = tokens(group)
+                        self.assertEqual(marker, "json-chunks")
+                        self.assertLessEqual(len(parts), 62)
+                        children.extend(parts)
+                    level = children
+                self.assertEqual(len(level), leaf_count)
+                self.assertTrue(all(len(leaf.encode()) <= 48 for leaf in level))
+                if depth == 1:
+                    first = json.dumps('"' + 'x' * 44)
+                    middle = json.dumps('x' * 46)
+                    last = json.dumps('x' * 44 + '"')
+                    legacy = " ".join([first] + [middle] * (leaf_count - 2) + [last])
+                    self.assertEqual(encoded, f"(json-chunks {legacy})")
+
+    def test_nested_structured_value_preserves_escaped_unicode(self):
+        value = {"goals": ['λ "h" \\ (x)\n' * 500, False, None]}
+        self.assertEqual(decode(encode(value)), value)
+        malformed = '(json-chunks (json-chunks 2))'
+        self.assertEqual(decode(malformed), malformed)
+
     def test_structured_json_is_one_lossless_atom_slot(self):
         for value in [[], {}, ["A short consequence."], {"target": "P n"}, [1, True, None],
                       {"locals": [{"name": "h", "type": "P n"}]}]:
@@ -79,6 +115,21 @@ class TestCodec(unittest.TestCase):
 
 
 class TestTokens(unittest.TestCase):
+    def test_arity_guard_checks_each_ffi_payload_before_delivery(self):
+        space = MorkSpace.__new__(MorkSpace)
+        space._command = Mock(return_value="")
+        full = "(" + " ".join(['"quoted ( )"'] * 63) + ")"
+        space.match(f"(field $id {full})", "$id")
+        space._command.assert_called_once()
+        space._command.reset_mock()
+        over_limit = "(" + " ".join(["item"] * 64) + ")"
+        for method, args in [(space.add, ("(ok)", over_limit)), (space.remove, (over_limit,)),
+                             (space.match, (f"(field {over_limit})", "$id")),
+                             (space.match, ("(field $id)", f"($id {over_limit})"))]:
+            with self.subTest(method=method.__name__), self.assertRaisesRegex(MalformedAtom, "63 slots"):
+                method(*args)
+        space._command.assert_not_called()
+
     def test_splits_top_level_slots(self):
         self.assertEqual(
             tokens('(field "p" "s1" "status" "open")'),
@@ -149,6 +200,21 @@ class TestMorkViewNodes(unittest.TestCase):
         self.view.set_field(self.id_for("hyp1"), "consequences", fields["consequences"])
         self.assertEqual(dict(self.view.node(self.id_for("hyp1")).fields), fields)
         self.assertEqual(dict(self.view.snapshot(self.proof)[1].node(self.id_for("hyp1")).fields), fields)
+
+    def test_revision_seven_target_survives_native_projection_and_replacement(self):
+        fixture = Path(__file__).parent / "fixtures" / "primitive-triple-target.txt"
+        target = fixture.read_text(encoding="utf-8").removesuffix("\n")
+        self.assertEqual(len(json.dumps(target, ensure_ascii=False).encode()), 8070)
+        node_id = self.id_for("fs-1")
+        edge_id = self.id_for("edge-1")
+        self.view.add_node(node_id, "FormalState", {"target": target})
+        self.view.add_edge("ON_STATE", self.id_for("a"), node_id, edge_id, {"target": target})
+        self.assertEqual(self.view.node(node_id).fields["target"], target)
+        self.assertEqual(self.view.edge(edge_id).fields["target"], target)
+        self.view.set_field(node_id, "target", "short")
+        self.view.remove_edge(edge_id)
+        self.assertEqual(self.view.node(node_id).fields, {"target": "short"})
+        self.assertIsNone(self.view.edge(edge_id))
 
     def test_set_field_replaces_rather_than_accumulates(self):
         self.view.add_node(self.id_for("s1"), "FormalState", {"status": "open"})

@@ -10,9 +10,8 @@ process start, so `LD_PRELOAD` must name it (see `scripts/with-mork.sh`), and
 `MORK_LIBRARY` or the `library_path` argument gives the path.
 
 A malformed s-expression makes MORK panic, and `rust_mork` is `extern "C"`, so
-the panic cannot unwind: the process aborts with nothing to catch. Every string
-is checked for balance here, before it crosses, so a bad atom is a Python error
-rather than a dead gate.
+the panic cannot unwind. Check expression balance and native arity before
+passing a projection or query to Rust.
 
 The Rust side holds one process-wide space behind a `OnceLock`; constructing a
 second `MorkSpace` does not give you a second space.
@@ -22,11 +21,17 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 from typing import Sequence
+
+from mork.atoms import MAX_EXPRESSION_ARITY
 
 __all__ = ["MorkSpace", "MorkError", "MorkUnavailable", "MalformedAtom"]
 
 _ENV_VAR = "MORK_LIBRARY"
+# The pinned frontend splits on space, tab, newline and parentheses. A quote
+# inside a bare symbol belongs to that symbol.
+_TOKEN = re.compile(r'[ \t\n]+|;[^\n]*|[()]|"(?:[^"\\]|\\[\s\S])*"|[^() \t\n"][^() \t\n]*')
 
 
 class MorkError(Exception):
@@ -55,47 +60,36 @@ class _RustBuffer(ctypes.Structure):
 
 
 def check_balanced(sexpr: str) -> None:
-    """Raise `MalformedAtom` unless `sexpr` is one balanced s-expression.
-
-    Parens inside a quoted string do not count, and a backslash escapes the next
-    character. A guard against aborting the process, not a MORK parser: it
-    accepts strings MORK may still reject for other reasons.
-    """
+    """Check that the payload is one expression with representable slot counts."""
     text = sexpr.strip()
     if not text:
         raise MalformedAtom("empty s-expression")
     if not text.startswith("("):
         raise MalformedAtom(f"s-expression must start with '(': {sexpr!r}")
 
-    depth = 0
-    in_string = False
-    escaped = False
-    for position, character in enumerate(text):
-        if escaped:
-            escaped = False
-        elif character == "\\":
-            escaped = True
-        elif in_string:
-            if character == '"':
-                in_string = False
-        elif character == '"':
-            in_string = True
-        elif character == "(":
-            depth += 1
-        elif character == ")":
-            depth -= 1
-            if depth == 0 and position != len(text) - 1:
-                raise MalformedAtom(
-                    f"trailing text after the s-expression in {sexpr!r}: "
-                    f"{text[position + 1:]!r}"
-                )
-            if depth < 0:
-                raise MalformedAtom(f"unbalanced ')' in {sexpr!r}")
-
-    if in_string:
-        raise MalformedAtom(f"unterminated string in {sexpr!r}")
-    if depth != 0:
-        raise MalformedAtom(f"{depth} unclosed '(' in {sexpr!r}")
+    arities: list[int] = []
+    position = 0
+    while position < len(text):
+        match = _TOKEN.match(text, position)
+        if match is None:
+            raise MalformedAtom(f"unterminated string at offset {position}")
+        position = match.end()
+        first = text[match.start()]
+        if first in " \t\n;":
+            continue
+        if first == ")":
+            arities.pop()
+            if not arities and position != len(text):
+                raise MalformedAtom(f"trailing text after expression at offset {position}")
+            continue
+        if arities:
+            arities[-1] += 1
+            if arities[-1] > MAX_EXPRESSION_ARITY:
+                raise MalformedAtom(f"expression exceeds {MAX_EXPRESSION_ARITY} slots at offset {match.start()}")
+        if first == "(":
+            arities.append(0)
+    if arities:
+        raise MalformedAtom(f"{len(arities)} unclosed '(' in expression")
 
 
 class MorkSpace:
@@ -162,6 +156,7 @@ class MorkSpace:
         """
         check_balanced(pattern)
         query = f"({pattern} {template})"
+        check_balanced(query)
         return self._lines(self._command(b"match", query.encode("utf-8")))
 
     def atoms(self) -> list[str]:

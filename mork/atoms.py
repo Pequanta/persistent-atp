@@ -14,10 +14,14 @@ __all__ = [
     "field_atom",
     "projected_atom",
     "to_add_command",
+    "MAX_EXPRESSION_ARITY",
 ]
 
 _MAX_TOKEN_BYTES = 56
 _MAX_CHUNK_BYTES = 48
+# Native MORK stores the number of slots (including the head) in six bits.
+MAX_EXPRESSION_ARITY = 63
+_CHUNKS_PER_GROUP = MAX_EXPRESSION_ARITY - 1
 
 
 def encode(value: Any) -> str:
@@ -46,9 +50,13 @@ def encode(value: Any) -> str:
             current = candidate
     if current:
         chunks.append(current)
-    return "(json-chunks " + " ".join(
-        json.dumps(chunk, ensure_ascii=False) for chunk in chunks
-    ) + ")"
+    parts = [json.dumps(chunk, ensure_ascii=False) for chunk in chunks]
+    while len(parts) > _CHUNKS_PER_GROUP:
+        parts = [
+            "(json-chunks " + " ".join(parts[start:start + _CHUNKS_PER_GROUP]) + ")"
+            for start in range(0, len(parts), _CHUNKS_PER_GROUP)
+        ]
+    return "(json-chunks " + " ".join(parts) + ")"
 
 
 def extract_proof_id(identity: str) -> str:

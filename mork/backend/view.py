@@ -24,13 +24,10 @@ __all__ = ["MorkView", "decode", "encode", "tokens"]
 def decode(token: str) -> Any:
     """Decode one JSON atom slot, preserving hand-authored bare symbols."""
     if token.startswith("(json-chunks ") and token.endswith(")"):
-        parts = tokens(token)
-        if parts and parts[0] == "json-chunks":
-            try:
-                serialized = "".join(json.loads(part) for part in parts[1:])
-                return json.loads(serialized)
-            except (json.JSONDecodeError, TypeError):
-                return token
+        try:
+            return json.loads(_chunk_text(token))
+        except (ValueError, TypeError):
+            return token
     try:
         return json.loads(token)
     except json.JSONDecodeError:
@@ -79,6 +76,15 @@ def tokens(sexpr: str) -> list[str]:
     if current:
         found.append("".join(current))
     return found
+
+
+def _chunk_text(token: str) -> str:
+    if token.startswith("(json-chunks ") and token.endswith(")"):
+        return "".join(_chunk_text(part) for part in tokens(token)[1:])
+    chunk = json.loads(token)
+    if not isinstance(chunk, str):
+        raise ValueError("JSON chunk is not text")
+    return chunk
 
 
 class MorkView:
