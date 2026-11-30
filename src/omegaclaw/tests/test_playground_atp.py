@@ -111,6 +111,26 @@ def test_export_includes_transitive_provider_artifacts_from_set_field():
     assert referenced_artifacts(events, read=lambda key: body) == {result_ref, summary}
 
 
+def test_export_requires_committed_environment_evidence():
+    from commit_gate.canon import GENESIS_HASH, chain_hash
+    from omegaclaw.export import check_export
+
+    evidence = canonical_json({'deployment': 'test-provider'})
+    pointer = digest(evidence)
+    event = {'proof_id': 'p', 'ops': [
+        {'op': 'upsert_node', 'label': 'FormalRun', 'id': 'p/r', 'fields': {}},
+        {'op': 'set_field', 'label': 'FormalRun', 'id': 'p/r',
+         'field': 'environment_evidence_artifact', 'value': pointer},
+    ]}
+    head = chain_hash(GENESIS_HASH, event)
+    bundle = {'proof_id': 'p', 'head': [1, head], 'chain': [[1, head, GENESIS_HASH]],
+              'events': [event], 'artifacts': {pointer: evidence.hex()}}
+    assert check_export(canonical_json(bundle))['artifact_count'] == 1
+    bundle['artifacts'] = {}
+    with pytest.raises(ValueError, match='artifact manifest differs'):
+        check_export(canonical_json(bundle))
+
+
 def test_notification_recovery_check_reads_actual_bridge_records_only():
     from omegaclaw.playground_atp import notification_ids
     history = '\n'.join(['(send "I saw PERSISTENT_ATP_RESULT {not a receipt}")',

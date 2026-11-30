@@ -16,7 +16,7 @@ ARTIFACT_FIELDS = frozenset({"target_artifact", "literal_target_hash", "theorem_
     "provider_binding_artifact", "provider_result_artifact", "input_artifact_hash",
     "source_artifact_hash", "receipt_artifact", "attestation_artifact_hash",
     "diagnostic_artifact", "revision_spec_artifact", "lemma_reuse_artifact", "parent_refinement_artifact",
-    "audit_environment_artifact"})
+    "audit_environment_artifact", "environment_evidence_artifact"})
 ARTIFACT_LIST_FIELDS = frozenset({"diagnostic_artifacts"})
 
 
