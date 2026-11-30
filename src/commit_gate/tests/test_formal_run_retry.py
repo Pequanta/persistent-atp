@@ -302,7 +302,7 @@ def test_existing_candidate_certificate_prevents_another_attempt(case):
 
 
 def test_adapter_retry_results_commit_without_bypassing_artifact_or_wire_validation(case):
-    atp, request, admission, first, remote, _, transport = setup_adapter("goal")
+    atp, request, admission, first, _, provider_call, transport = setup_adapter("goal")
     case.run_id = request["run_id"]
     # Match the real recorded admission: input resolution finishes later.
     admission.update(input_artifact_hash=None, source_artifact_hash=None, source_origin=None)
@@ -333,16 +333,14 @@ def test_adapter_retry_results_commit_without_bypassing_artifact_or_wire_validat
 
     def call(method, path, payload=None, **kwargs):
         nonlocal phase
-        if path == "/formal-capabilities":
-            return example("01-capabilities")["response"]["body"]
-        if path == "/formal-search/start":
-            assert payload == request
-            return deepcopy(admission)
-        if method == "POST" and path.endswith("/retry"):
+        run_path = "/formal-search/" + request["run_id"]
+        if method == "POST" and path == run_path + "/retry":
             assert payload == {}  # No replacement input or replenished budget.
             phase = 2
             return deepcopy(second)
-        return deepcopy(first if phase == 1 else final)
+        if method == "GET" and path == run_path:
+            return deepcopy(first if phase == 1 else final)
+        return provider_call(method, path, payload, **kwargs)
 
     with patch.object(atp, "_call", side_effect=call), patch.object(atp, "_transport", side_effect=transport):
         case.accept(case.ops(atp.formal_search_start(request)))
