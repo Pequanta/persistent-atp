@@ -85,7 +85,7 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
         if self.observation_deadline is not None:
             left = self.observation_deadline - time.time()
             if left <= 0:
-                raise MathsAIAPIError('formal observation deadline elapsed')
+                raise MathsAIAPIError('formal observation deadline elapsed', code='FORMAL_TRANSPORT_TIMEOUT')
             deadline = min(deadline, time.monotonic() + left)
         headers = {"Accept": "application/octet-stream" if binary else "application/json"}
         if data is not None:
@@ -150,6 +150,9 @@ class MathsAIHTTPFormalATP(FormalATPAdapter):
             table = ready['backends']
             worker = table.get('mcts-actor-critic') if isinstance(table, dict) else None
             available = isinstance(available, bool) and isinstance(worker, dict) and worker.get('ready') is True
+        if available is False:
+            unready = MathsAIAPIError('MCTS worker is not ready', code='FORMAL_DEPLOYMENT_UNAVAILABLE')
+            raise MathsAIAPIError('MCTS worker is not ready', code='MCTS_IDENTITY_UNAVAILABLE') from unready
         if available is not True or not isinstance(digest, str):
             raise MathsAIAPIError('MCTS worker is unready or lacks checkpoint provenance', code='MCTS_IDENTITY_UNAVAILABLE')
         digest = digest.lower().removeprefix('sha256:')

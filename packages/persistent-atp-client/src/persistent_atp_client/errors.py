@@ -6,8 +6,9 @@ class ClientError(Exception):
     code = "CLIENT_ERROR"
     retryable = False
 
-    def __init__(self, message: str = "", *, request_id: str | None = None, operation_ref=None):
+    def __init__(self, message: str = "", *, request_id: str | None = None, operation_ref=None, readiness_category=None):
         super().__init__(message or self.code)
+        self.readiness_category = readiness_category
         self.request_id = request_id
         self.operation_ref = operation_ref
 

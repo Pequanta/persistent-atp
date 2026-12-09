@@ -24,6 +24,7 @@ from mathproof.maths_ai_http import MathsAIAPIError as FormalV2Error, MathsAIHTT
 from mathproof.formal_v2_admission import admit_search, admit_replay, environment_evidence_ref, promotion_proposal
 from mathproof.scheduler import GlobalScheduler
 from .provisioning import formal_binding
+from .readiness_errors import ReadinessError
 from .frameworks.settlement import FORMAL_REFUSAL_CODES
 
 
@@ -203,9 +204,10 @@ class FormalWorkflow:
         caps = client.formal_capabilities()  # Exact pinned nine-schema compatibility.
         identity = self.config.deployment_id or (caps.get('default') or {}).get('deployment_id')
         deployment = caps['deployments'].get(identity)
-        if not deployment or not deployment['available'] or not deployment.get('environment_hash'):
-            raise FormalV2Error('configured formal deployment is unavailable', code='FORMAL_DEPLOYMENT_UNAVAILABLE')
-        expected_backend = {'constructed': 'accepted-gnn', 'mcts-source-aware': 'mcts-actor-critic'}.get(identity)
+        if not deployment:
+            raise FormalV2Error(f'unknown formal deployment {identity!r}', code='FORMAL_SELECTION_INVALID')
+        expected_backend = {'constructed': 'accepted-gnn', 'accepted-gnn-frozen': 'accepted-gnn',
+                            'mcts-source-aware': 'mcts-actor-critic'}.get(identity)
         if expected_backend and deployment['backend'] != expected_backend:
             raise FormalV2Error('configured formal deployment advertises an unexpected backend')
         profile = self.config.profile
@@ -214,30 +216,53 @@ class FormalWorkflow:
         if profile is None and len(deployment['profiles']) == 1:
             profile = next(iter(deployment['profiles']))
         if profile not in deployment['profiles']:
-            raise FormalV2Error('explicit formal profile is required')
+            raise FormalV2Error(f'unknown or missing profile {profile!r} for {identity!r}', code='FORMAL_SELECTION_INVALID')
+        saved = None
+        if self.config.formal_binding_path:
+            saved = json.loads(Path(self.config.formal_binding_path).read_bytes())
+            if not isinstance(saved, dict):
+                raise FormalV2Error('invalid saved formal binding; restore the original installation',
+                                    code='FORMAL_DEPLOYMENT_DRIFT')
+            expected, actual = saved.get('environment_hash'), deployment.get('environment_hash')
+            if actual and expected != actual:
+                raise FormalV2Error(f'environment_hash differs from the pinned formal binding '
+                                    f'(expected {expected}, received {actual}); restore the saved environment',
+                                    code='FORMAL_DEPLOYMENT_DRIFT')
+        if not deployment['available'] or not deployment.get('environment_hash'):
+            raise FormalV2Error('configured formal deployment is unavailable', code='FORMAL_DEPLOYMENT_UNAVAILABLE')
         if 'source' not in deployment['inputs']:
             raise FormalV2Error('configured deployment cannot execute committed Lean source inputs')
         if deployment['backend'] == 'mcts-actor-critic':
             client.verify_mcts_checkpoint(deployment.get('model'))
         selected = (identity, profile, deployment)
         pin = formal_binding(selected)
-        if self.config.formal_binding_path:
-            if json.loads(Path(self.config.formal_binding_path).read_bytes()) != pin:
-                raise FormalV2Error('advertised deployment differs from the pinned formal binding', code='FORMAL_DEPLOYMENT_DRIFT')
+        if saved is not None and saved != pin:
+            changes = ', '.join(key for key in pin if saved.get(key) != pin[key])
+            raise FormalV2Error(f'advertised deployment differs from the pinned formal binding ({changes}); '
+                                'restore the saved deployment or submit a new theorem for the new binding',
+                                code='FORMAL_DEPLOYMENT_DRIFT')
         intake = getattr(self.service, 'intake', None)
         if deployment['backend'] == 'mcts-actor-critic' and intake and intake.config.lemma_reuse != 'disabled':
             raise FormalV2Error('MCTS verified lemma reuse is unqualified; select disabled')
         return selected
 
-    def ready(self):
+    def check_readiness(self):
+        """Observe the selected deployment without running a proof or admitting work."""
         try:
             client = self.client()
             client.timeout = min(client.timeout, 5)
             client.observation_deadline = time.time() + 5
-            deployment = self.deployment(client)
-            self.reuse_profile(deployment=deployment)
+            selected = self.deployment(client)
+            self.reuse_profile(deployment=selected)
+            return selected
+        except (FormalV2Error, OSError, ValueError, KeyError, TypeError) as exc:
+            raise ReadinessError.provider(self.config, exc) from exc
+
+    def ready(self):
+        try:
+            self.check_readiness()
             return True
-        except (FormalV2Error, OSError, ValueError, KeyError, TypeError):
+        except ReadinessError:
             return False
 
     def _load(self, operation):

@@ -35,6 +35,7 @@ from mathproof.scheduler import GlobalScheduler
 from artifacts.errors import ArtifactIntegrityError
 
 from .service import OperationService
+from .readiness_errors import ReadinessError
 from .research_receipts import verified_local_settlement, public_settlement
 
 MAX_RECONCILIATION_JOBS = 32
@@ -158,21 +159,31 @@ class ReferenceReceiver:
         """Bounded HTTP observation; slow storage/provider checks run in workers."""
         with self._lock:
             if self._closing:
-                return {'ready': False, 'status': 'draining'}
+                return {'ready': False, 'status': 'draining', 'category': 'receiver-draining', 'retryable': True}
             record = self._storage_record
             storage = (record['available'] if record is not None
                 and self._readiness_clock() - record['checked_at'] < READINESS_TTL_SECONDS else None)
             if storage is None and not self._storage_pending:
                 self._storage_pending = True
                 self._storage_executor.submit(self._check_storage)
-        formal = self._formal_readiness() if self.service.formal is not None else True
-        return {'ready': storage is True and formal is True,
-            'status': 'ready' if storage is True and formal is True else 'pending' if None in (storage, formal) else 'unavailable',
+            formal = self._formal_readiness() if self.service.formal is not None else True
+            ready = storage is True and formal is True
+            failure = {}
+            if not ready:
+                if formal is False and self._readiness_record is not None:
+                    failure = self._readiness_record['failure']
+                elif storage is False and record is not None:
+                    failure = record['failure']
+                else:
+                    failure = {'category': 'readiness-pending', 'retryable': True}
+        return {'ready': ready,
+            'status': 'ready' if ready else 'pending' if None in (storage, formal) else 'unavailable',
             'storage': storage, 'formal': formal if self.service.formal is not None else 'not-configured',
-            'receiver_mode': self.service.receiver_mode}
+            'receiver_mode': self.service.receiver_mode, **failure}
 
     def _check_storage(self):
         available = False
+        failure = {'category': 'storage-busy', 'retryable': True}
         try:
             # A busy workflow must not block the HTTP health/readiness routes.
             if self.service.lock.acquire(timeout=1):
@@ -188,11 +199,11 @@ class ReferenceReceiver:
                     available = True
                 finally:
                     self.service.lock.release()
-        except Exception:
-            available = False
+        except Exception as exc:
+            failure = ReadinessError.storage('Receiver storage', exc).as_dict()
         finally:
             with self._lock:
-                self._storage_record = {'available': available, 'checked_at': self._readiness_clock()}
+                self._storage_record = {'available': available, 'failure': failure, 'checked_at': self._readiness_clock()}
                 self._storage_pending = False
 
     def _artifact(self, address):
@@ -293,13 +304,22 @@ class ReferenceReceiver:
 
     def _check_readiness(self, key):
         try:
+            failure = {'category': 'provider-unavailable', 'retryable': True}
             try:
-                available = key[0].ready() is True
+                probe = getattr(key[0], 'check_readiness', None)
+                if probe is None:
+                    available = key[0].ready() is True
+                else:
+                    probe()
+                    available = True
+            except ReadinessError as exc:
+                available, failure = False, exc.as_dict()
             except Exception:
                 available = False
+                failure = {'category': 'provider-probe-error', 'retryable': False}
             with self._lock:
                 if not self._closing and self._readiness_key() == key:
-                    self._readiness_record = {'key': key, 'available': available,
+                    self._readiness_record = {'key': key, 'available': available, 'failure': failure,
                         'checked_at': self._readiness_clock()}
         finally:
             with self._lock:
@@ -307,6 +327,16 @@ class ReferenceReceiver:
                 changed = not self._closing and self._readiness_key() != key
             if changed:
                 self._formal_readiness()
+
+    def _require_formal_ready(self):
+        with self._lock:
+            ready = self._formal_readiness()
+            if ready is True:
+                return
+            failure = (self._readiness_record['failure'] if ready is False and self._readiness_record
+                       else {'category': 'readiness-pending', 'retryable': True})
+            error = TransientUnavailable if failure['retryable'] else ReviewRequired
+            raise error('formal provider readiness check failed', readiness_category=failure['category'])
 
     async def capabilities(self, contract_version: str = "2.0") -> CapabilitySet:
         if contract_version not in {"2.0", "2.1", "2.2", "2.3", "2.4"}:
@@ -380,12 +410,12 @@ class ReferenceReceiver:
                 and request.action.category != 'formal-run'):
             raise UnsupportedCapability('selected category has no configured cycle executor')
         capabilities = await self.capabilities(request.contract_version)
-        if request.action.kind not in capabilities.actions:
-            raise UnsupportedCapability("action is unavailable under this contract version")
         formal_action = isinstance(request.action, (FormalSearch, ParentRefine,BoundedRefine)) or (
             self.service.cycles is not None and isinstance(request.action, (ProofCycle, SelectedProofCycle)))
-        if formal_action and self.service.formal is not None and self._formal_readiness() is not True:
-            raise TransientUnavailable('formal provider readiness is pending; retry the original request')
+        if formal_action and self.service.formal is not None:
+            self._require_formal_ready()
+        if request.action.kind not in capabilities.actions:
+            raise UnsupportedCapability("action is unavailable under this contract version")
         if isinstance(request.action, QueueResearchMoves) and request.preconditions.expected_revision is None:
             raise ValueError("guidance requires an expected proof revision")
         if request.deadline is not None and request.deadline <= datetime.now(timezone.utc):
@@ -442,8 +472,8 @@ class ReferenceReceiver:
                 row = self._db.execute("SELECT * FROM requests WHERE principal=? AND workspace_id=? AND request_id=?",
                                        (self.principal, self.workspace_id, request.request_id)).fetchone()
                 if row is None:
-                    if formal_action and self.service.formal is not None and self._formal_readiness() is not True:
-                        raise TransientUnavailable('formal provider readiness changed before admission')
+                    if formal_action and self.service.formal is not None:
+                        self._require_formal_ready()
                     # Artifact validation and lock acquisition may cross the
                     # deadline. Linearize new admission only after rechecking;
                     # an existing admission remains recoverable after expiry.

@@ -173,11 +173,13 @@ class HTTPReceiverAdapter:
     def _raise_http(status, content):
         fallback = {400: InvalidRequest, 401: Unauthenticated, 403: Forbidden, 404: ArtifactUnavailable,
                     409: IdempotencyConflict, 410: CursorExpired, 422: UnsupportedCapability, 429: RateLimited}
-        message = "HTTP_ERROR"
+        message, category = "HTTP_ERROR", None
         try:
             payload = _json(content)
             if isinstance(payload, dict) and isinstance(payload.get("error_code"), str):
                 message = payload["error_code"]
+                if isinstance(payload.get("readiness_category"), str):
+                    category = payload["readiness_category"]
         except (ValueError, UnicodeError):
             pass
         named = {cls.code: cls for cls in (
@@ -185,7 +187,8 @@ class HTTPReceiverAdapter:
             IdempotencyConflict, InvalidRequest, QuotaExceeded, RateLimited, RequestIdExpired,
             ReviewRequired, StalePrecondition, TransientUnavailable, Unauthenticated,
             UnsupportedCapability, UnsupportedContract)}
-        raise named.get(message, fallback.get(status, TransientUnavailable))(message)
+        error = named.get(message, fallback.get(status, TransientUnavailable))
+        raise error(message, readiness_category=category)
 
     @staticmethod
     def _path(*segments):

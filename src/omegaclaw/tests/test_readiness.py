@@ -153,3 +153,61 @@ def test_restart_does_not_reuse_cached_provider_availability(tmp_path):
         if reopened is not None:
             reopened.close()
         service.close()
+
+
+@pytest.mark.parametrize('category,retryable', [('FORMAL_TRANSPORT_TIMEOUT', True), ('FORMAL_DEPLOYMENT_DRIFT', False)])
+def test_receiver_preserves_readiness_category_through_http(tmp_path, category, retryable):
+    from omegaclaw.readiness_errors import ReadinessError
+    from persistent_atp_client.adapters.http import HTTPReceiverAdapter
+    from persistent_atp_client.errors import ReviewRequired
+
+    class Provider:
+        config = SimpleNamespace(mode='real')
+
+        def check_readiness(self):
+            raise ReadinessError('readiness diagnostic', category=category, retryable=retryable)
+
+    service = OperationService(tmp_path)
+    service.formal = Provider()
+    receiver = ReferenceReceiver(service)
+    token = 'readiness-regression-test-token'
+    server = serve(service, token, receiver=receiver)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f'http://127.0.0.1:{server.server_port}'
+    try:
+        wait_checked(receiver)
+        response = httpx.get(url + '/ready', timeout=2)
+        assert response.status_code == 503
+        assert response.json()['category'] == category and response.json()['retryable'] is retryable
+        client = HTTPReceiverAdapter(url, token=token)
+        request = ActionRequest('not-admitted', 'reference', FormalSearch('p1', 'p1/c-1', Budget(1, 100)))
+        with pytest.raises(TransientUnavailable if retryable else ReviewRequired) as refused:
+            asyncio.run(client.submit(request))
+        assert refused.value.readiness_category == category
+        assert receiver._db.execute('SELECT COUNT(*) FROM requests').fetchone()[0] == 0
+    finally:
+        server.shutdown()
+        server.server_close()
+        receiver.close()
+        service.close()
+
+
+@pytest.mark.parametrize('deployment,profile,available,category,retryable', [
+    ('missing', 'puct', True, 'FORMAL_SELECTION_INVALID', False),
+    ('mcts-source-aware', 'missing', False, 'FORMAL_SELECTION_INVALID', False),
+    ('mcts-source-aware', 'puct', False, 'FORMAL_DEPLOYMENT_UNAVAILABLE', True),
+])
+def test_classify_selected_deployment_at_source(monkeypatch, deployment, profile, available, category, retryable):
+    from omegaclaw.formal_runtime import FormalProviderConfig, FormalWorkflow
+    from omegaclaw.readiness_errors import ReadinessError
+
+    worker = {'backend': 'mcts-actor-critic', 'available': available, 'profiles': {'puct': {}}}
+    config = FormalProviderConfig('http://localhost:8000', deployment_id=deployment, profile=profile)
+    workflow = FormalWorkflow(None, config)
+    client = SimpleNamespace(timeout=5, formal_capabilities=lambda: {'deployments': {'mcts-source-aware': worker}})
+    monkeypatch.setattr(workflow, 'client', lambda: client)
+    with pytest.raises(ReadinessError) as refusal:
+        workflow.check_readiness()
+    assert refusal.value.as_dict() == {'category': category, 'retryable': retryable}
+    assert deployment in str(refusal.value) and profile in str(refusal.value)

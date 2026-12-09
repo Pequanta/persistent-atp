@@ -197,7 +197,12 @@ def serve(service, token: str, host: str = "127.0.0.1", port: int = 0, *, receiv
                 self._send(200, to_dict(data))
             except ClientError as exc:
                 code = 409 if exc.code == "IDEMPOTENCY_CONFLICT" else 403 if exc.code == "FORBIDDEN" else 422
-                self._send(code, {"error_code": exc.code})
+                body = {"error_code": exc.code}
+                if exc.readiness_category is not None:
+                    body.update(readiness_category=exc.readiness_category, retryable=exc.retryable)
+                    if exc.retryable:
+                        code = 503
+                self._send(code, body)
             except (ValueError, TypeError, KeyError):
                 self._send(400, {"error_code": "INVALID_REQUEST"})
             except Exception:
