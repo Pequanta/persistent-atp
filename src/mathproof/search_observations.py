@@ -124,6 +124,16 @@ def read_native_search(view, artifacts, run_id, *, max_examples=6):
     if not isinstance(trials, list) or not isinstance(nodes, list):
         raise ValueError('native summary lacks complete trial and node arrays')
     if report.get('tactic_trials') != len(trials): raise ValueError('native trial aggregate differs from its observations')
+    recovery = {}
+    if "restorations" in report:
+        fields = ("restorations", "reconstruction_steps", "verification_steps")
+        if any(type(report.get(k)) is not int or report[k] < 0 for k in fields):
+            raise ValueError("invalid native reconstruction accounting")
+        recovery = {k: report[k] for k in fields}
+        attempt = result["budget_used"]["attempt"]
+        total = len(trials) + recovery["reconstruction_steps"] + recovery["verification_steps"]
+        if total > attempt["tactic_steps"] or (attempt["tactic_steps_exact"] and total != attempt["tactic_steps"]):
+            raise ValueError("native reconstruction charge differs from settled attempt")
     by_id = {n['id']: n for n in nodes}
     if len(by_id) != len(nodes): raise ValueError('duplicate native occurrence identity')
     examples, families = [], set()
@@ -153,7 +163,7 @@ def read_native_search(view, artifacts, run_id, *, max_examples=6):
     return {**identity,
         'legacy_profile': summary.get('profile') if summary.get('profile') != profile else None,
         'outcome': {'disposition': result['disposition'], 'termination': result['termination'],
-            'budget': deepcopy(snapshot['budget']), 'trials': len(trials),
+            'budget': deepcopy(snapshot['budget']), 'trials': len(trials), **recovery,
             'executed_transitions': sum(t.get('status')=='executed' for t in trials),
             'lean_errors': sum(t.get('status')=='lean_error' for t in trials),
             'trial_outcomes': dict(sorted(Counter(str(t.get('status','unknown')) for t in trials).items())),

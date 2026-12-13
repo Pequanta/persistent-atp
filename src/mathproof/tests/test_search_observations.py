@@ -120,3 +120,17 @@ def test_assignment_inspection_is_diagnostic_and_preserves_order():
     summary["trace"]["subgoals"].reverse()
     with pytest.raises(ValueError):
         shared_inspections(summary)
+
+
+def test_provider_recovery_steps_are_separate_and_reconciled():
+    def recovery(binding, summary, fields):
+        summary["report"].update(restorations=1, reconstruction_steps=4, verification_steps=3)
+        binding["snapshot"]["result"]["budget_used"] = {"attempt": {"tactic_steps": 151, "tactic_steps_exact": True}}
+    outcome = read_native_search(*case(recovery), "p1/fr-1")["outcome"]
+    assert outcome["reconstruction_steps"] == 4 and outcome["trials"] == 144
+
+    def incorrect(binding, summary, fields):
+        recovery(binding, summary, fields)
+        summary["report"]["reconstruction_steps"] = 3
+    with pytest.raises(ValueError, match="reconstruction charge"):
+        read_native_search(*case(incorrect), "p1/fr-1")
