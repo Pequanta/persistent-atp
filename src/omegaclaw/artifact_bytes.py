@@ -48,6 +48,14 @@ class ReferenceArtifactStore:
             raise ValueError("artifact bytes corrupted")
         return content
 
+    def read_range(self, pointer, start, length):
+        if not is_valid_hash(pointer) or start < 0 or length < 0:
+            raise ValueError("invalid artifact range")
+        with (self.root / pointer.split(":", 1)[1]).open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            stream.seek(start)
+            return size, stream.read(length)
+
     def exists(self, pointer: str) -> bool:
         try:
             self.get(pointer)

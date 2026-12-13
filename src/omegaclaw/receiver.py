@@ -916,14 +916,51 @@ class ReferenceReceiver:
             self._db.execute("INSERT OR IGNORE INTO artifact_grants VALUES (?,?,?)", (self.principal, workspace_id, pointer))
         return ArtifactRef(pointer, len(source), media_type)
 
-    async def get_artifact(self, ref: ArtifactRef, *, workspace_id: str) -> bytes:
+    def _authorize_artifact(self, ref, workspace_id):
         self._scope(workspace_id)
         with self._lock:
             grant = self._db.execute("SELECT 1 FROM artifact_grants WHERE principal=? AND workspace_id=? AND hash=?",
                                      (self.principal, workspace_id, ref.hash)).fetchone()
         if not grant:
             raise ArtifactUnavailable("artifact is not available in this workspace")
+
+    async def get_artifact(self, ref: ArtifactRef, *, workspace_id: str) -> bytes:
+        self._authorize_artifact(ref, workspace_id)
         return self._artifact(ref.hash)
+
+    def artifact_response(self, ref, workspace_id, query):
+        from persistent_atp_client.download import FORMAT, INLINE_LIMIT, MAX_DOWNLOAD, PART_SIZE, digest, response
+        self._authorize_artifact(ref, workspace_id)
+        read = getattr(self.service.artifacts, "read_range", None)
+        if read is None:
+            return response(self._artifact(ref.hash), query)
+        size, _ = read(ref.hash, 0, 0)
+        if not 0 <= size <= MAX_DOWNLOAD:
+            raise ValueError("artifact exceeds download limit")
+        if "part" in query:
+            index, = query["part"]
+            offset = int(index) * PART_SIZE
+            if not 0 <= offset < size:
+                raise ValueError("part out of bounds")
+            total, data = read(ref.hash, offset, PART_SIZE)
+            if total != size or len(data) != min(PART_SIZE, size - offset):
+                raise HashMismatch("artifact range changed")
+            return response(data, {})
+        if size <= INLINE_LIMIT:
+            return response(self._artifact(ref.hash), query)
+        if query.get("parts") != ["1"]:
+            raise ValueError("large artifacts require parts negotiation")
+        chunks = []
+        hasher = hashlib.sha256()
+        for offset in range(0, size, PART_SIZE):
+            total, data = read(ref.hash, offset, PART_SIZE)
+            if total != size or len(data) != min(PART_SIZE, size - offset):
+                raise HashMismatch("incomplete artifact")
+            hasher.update(data)
+            chunks.append(digest(data))
+        if "sha256:" + hasher.hexdigest() != ref.hash:
+            raise HashMismatch("stored artifact differs from its content address")
+        return {"format": FORMAT, "size": size, "hash": ref.hash, "parts": chunks}
 
     async def cancel(self, control: CancelRequest):
         if self.service.formal is None:

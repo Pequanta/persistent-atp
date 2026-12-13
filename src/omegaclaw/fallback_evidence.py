@@ -132,7 +132,12 @@ def validate_v2_report(service,report):
                     or stop_reason != report['reason'] or ordinal != len(chain) or decision is not decisions[-1]):
                 raise ValueError('candidate stop differs from terminal task outcome')
             if phase=='formalize':
-                if "candidate_screen" in e:
+                if "elaboration" in e:
+                    from .elaboration_screen import decision as compare
+                    expected = compare(service, by_name["initial"]["outcome"], e["outcome"], policy, e["elaboration"])
+                    if e.get("candidate_screen") != expected:
+                        raise ValueError("candidate elaboration decision differs from provider receipt")
+                elif "candidate_screen" in e:
                     from .candidate_screen import screen
                     expected = screen(service.view, by_name["initial"]["outcome"], e["outcome"], policy)
                     if not expected or expected != e["candidate_screen"]:

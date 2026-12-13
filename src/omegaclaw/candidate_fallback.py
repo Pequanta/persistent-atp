@@ -65,7 +65,7 @@ def eligibility(service,state):
     return rows
 
 
-def record_decision(workflow,task,phase,outcome, *, task_stop=None):
+def record_decision(workflow,task,phase,outcome, *, task_stop=None, elaboration=None):
     service=workflow.service
     with service.lock:
         state=workflow.validate_history(task);name=step_name(state,phase);row=workflow.ledger.step(task,name)
@@ -77,6 +77,10 @@ def record_decision(workflow,task,phase,outcome, *, task_stop=None):
         if phase=='formalize':
             if not task_stop:
                 decision = screen(service.view, state.get("initial_result") or {}, outcome, state["request"]["policy"])
+                if elaboration is not None:
+                    from .elaboration_screen import decision as compare
+                    e["elaboration"] = elaboration
+                    decision = compare(service, state["initial_result"], outcome, state["request"]["policy"], elaboration)
                 if decision:
                     e["candidate_screen"] = decision
             ref=outcome.get('report_artifact')
@@ -151,11 +155,15 @@ def tick(workflow,task,policy,stopped,cancelled):
             budget['max_steps'],replay['max_steps'],lambda child,s:service.formal.run(child,proof,claim,budget,
                 expected_revision=s['last_revision'],replay_budget=replay,cancelled=stopped))
     else:raise BoundedBlocked('unsupported versioned candidate phase')
+    elaboration = None
+    if phase == "formalize" and not stopped():
+        from .elaboration_screen import observe
+        elaboration = observe(service, state, outcome)
     if stopped():
         reason = 'TASK_CANCELLED' if cancelled() else 'TASK_DEADLINE_REACHED'
         record_decision(workflow, task, phase, outcome, task_stop=reason)
         return workflow._finish(task, reason)
-    record_decision(workflow,task,phase,outcome)
+    record_decision(workflow,task,phase,outcome,elaboration=elaboration)
     return None
 
 

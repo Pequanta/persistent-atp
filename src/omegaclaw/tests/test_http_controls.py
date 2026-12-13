@@ -61,3 +61,36 @@ def test_controls_roundtrip_and_preserve_idempotency_and_version_checks(tmp_path
         server.shutdown()
         server.server_close()
         service.close()
+
+
+def test_large_artifact_uses_only_authorized_storage_ranges(tmp_path, monkeypatch):
+    from persistent_atp_client import ArtifactRef
+    from persistent_atp_client.download import PART_SIZE, download
+    from persistent_atp_client.errors import ArtifactUnavailable, HashMismatch
+    from urllib.parse import urlsplit, parse_qs
+    service = OperationService(tmp_path)
+    receiver = ReferenceReceiver(service)
+    try:
+        content = b"abcde" * PART_SIZE
+        ref = ArtifactRef(service.artifacts.put(content))
+        with pytest.raises(ArtifactUnavailable):
+            receiver.artifact_response(ref, "reference", {"part": ["0"]})
+        with receiver._lock:
+            receiver._db.execute("INSERT INTO artifact_grants VALUES (?,?,?)",
+                                 (receiver.principal, "reference", ref.hash))
+        read = service.artifacts.read_range
+        def bounded(key, start, length):
+            assert length <= PART_SIZE
+            return read(key, start, length)
+        monkeypatch.setattr(service.artifacts, "read_range", bounded)
+        monkeypatch.setattr(service.artifacts, "get", lambda key: pytest.fail("whole-object read"))
+        async def request(method, path):
+            return receiver.artifact_response(ref, "reference", parse_qs(urlsplit(path).query))
+        assert asyncio.run(download(request, "/file", ref)) == content
+        with (service.artifacts.root / ref.hash[7:]).open("r+b") as stream:
+            stream.write(b"!")
+        with pytest.raises(HashMismatch):
+            receiver.artifact_response(ref, "reference", {"parts": ["1"]})
+    finally:
+        receiver.close()
+        service.close()

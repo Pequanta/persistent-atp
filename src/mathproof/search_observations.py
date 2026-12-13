@@ -31,6 +31,10 @@ def _mcts_observations(summary, identity, result, budget, max_examples):
                     for value in counters.values()):
                 raise ValueError(f'invalid MCTS {key} counters')
             outcome[key] = counters
+    if summary.get("format") == "maths-ai-unrepresentable-trace-v1":
+        if result.get("certificate") or result.get("tactic_edges") or summary.get("environment_hash") != identity["environment_hash"]:
+            raise ValueError("diagnostic trace cannot carry closure authority")
+        outcome["shared_inspections"] = shared_inspections(summary)
     trials = summary.get("trial_observations")
     if trials is not None:
         if not isinstance(trials, dict) or trials.get("format") != "maths-ai-mcts-trial-observations-v1":
@@ -160,3 +164,43 @@ def read_native_search(view, artifacts, run_id, *, max_examples=6):
         'coverage': {'total': len(trials), 'included': len(examples), 'omitted': len(trials)-len(examples),
             'selection': 'contextual occurrence, distinct tactic families, stable trial order',
             'reason': 'bounded-examples; excerpts may be clipped'}}
+
+
+def shared_inspections(summary):
+    """Bind each inspected occurrence to the producer and ordered replay slots."""
+    steps = summary.get("replay_steps") or []
+    if not steps:
+        return []
+    by_obligation = {tuple(s["obligation"]): s for s in steps}
+    order = {s["attempt"]: index for index, s in enumerate(steps, 1)}
+    if len(steps) != len(order) or len(steps) != len(by_obligation):
+        raise ValueError("ambiguous replay assignments")
+    stack = [((None, 0), summary["trace"])]
+    visited, records = set(), []
+    while stack:
+        key, node = stack.pop()
+        if key in visited:
+            raise ValueError("duplicate replay occurrence")
+        visited.add(key)
+        if node.get("discharged") is True:
+            record = node.get("inspection")
+            if not record:
+                continue  # older uninspected trace is diagnostic only
+            if (key in by_obligation or key[0] not in order or list(key) != node.get("obligation")
+                    or record.get("format") != "maths-ai-shared-discharge-v1"
+                    or (record["producer_attempt"], record["slot"]) != key
+                    or record.get("holes") != [] or record.get("universe_holes") is not False
+                    or record.get("status") != "complete" or not record.get("lean_name")
+                    or type(record["after_steps"]) is not int
+                    or not order[key[0]] <= record["after_steps"] <= len(steps)):
+                raise ValueError("invalid shared discharge inspection")
+            records.append(record)
+        else:
+            step = by_obligation.get(key)
+            if not step or len(node["subgoals"]) != len(step["children"]):
+                raise ValueError("replay child slots differ from diagnostic trace")
+            for child, shape in zip(node["subgoals"], step["children"], strict=True):
+                stack.append(((step["attempt"], shape[0]), child))
+    if not set(by_obligation) <= visited:
+        raise ValueError("unreachable replay obligation")
+    return records
