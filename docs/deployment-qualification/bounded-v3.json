@@ -1,0 +1,11 @@
+{
+  "version": 3,
+  "initial": {"max_steps": 48, "wall_clock_ms": 30000},
+  "candidate": {"max_steps": 48, "wall_clock_ms": 30000},
+  "parent": {"max_steps": 48, "wall_clock_ms": 30000},
+  "replay": {"max_steps": 64, "wall_clock_ms": 15000},
+  "total_search_steps": 240,
+  "total_replay_steps": 320,
+  "max_parent_attempts": 3,
+  "max_research": 2
+}
