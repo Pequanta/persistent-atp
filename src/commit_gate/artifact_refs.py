@@ -5,6 +5,7 @@ import json
 
 from .ops import AddEdge, RemoveEdge, SetField, UpsertNode
 from .reasons import Reason, Rejection
+from .review_binding import check_literal, check_review
 from .state import JournalOverlayView
 
 
@@ -47,6 +48,9 @@ def check_artifact_references(proposal, view, artifacts):
     certificates = {}
     replays = {}
     visited = set()
+    literals = {}
+    reviews = {}
+    managed = set()
 
     def collect(node_id):
         if node_id in visited:
@@ -55,7 +59,24 @@ def check_artifact_references(proposal, view, artifacts):
         node = effective.node(node_id)
         if node is None:
             return
+        if node.label == "Alignment":
+            for link in effective.edges_from(node_id, "ALIGNS_CLAIM"):
+                collect(link.dst_id)
+        if node.label == "FormalDeclaration":
+            for link in effective.edges_to(node_id, "ALIGNS_DECLARATION"):
+                collect(link.src_id)
         if node.label == "Claim":
+            if "literal_target_hash" in node.fields or "theorem_spec_artifact" in node.fields:
+                literals[node_id] = node
+            for link in effective.edges_to(node_id, "ALIGNS_CLAIM"):
+                alignment = effective.node(link.src_id)
+                if not alignment or alignment.fields.get("lifecycle") != "reviewed" or alignment.fields.get("verdict") != "aligned":
+                    continue
+                for decl in effective.edges_from(link.src_id, "ALIGNS_DECLARATION"):
+                    record = effective.node(decl.dst_id)
+                    if "theorem_spec_artifact" in node.fields or record and "intake_operation_id" in record.fields:
+                        managed.add(node_id)
+                        reviews[alignment.node_id] = alignment
             for edge in effective.edges_from(node_id, "PROVED_BY"):
                 collect(edge.dst_id)
             return
@@ -91,9 +112,9 @@ def check_artifact_references(proposal, view, artifacts):
 
     requires_store = any(f.get("binding_artifact_hash") for f in certificates.values())
     if artifacts is None:
-        if requires_store:
+        if requires_store or managed:
             return [Rejection(Reason.ARTIFACT_UNAVAILABLE,
-                              "v2 certificates require CommitGate(..., artifacts=store)")]
+                              "managed evidence requires CommitGate(..., artifacts=store)")]
         return []  # Compatibility for older providers without durable bindings.
 
     findings = []
@@ -111,6 +132,18 @@ def check_artifact_references(proposal, view, artifacts):
         findings.append(Rejection(
             Reason.ARTIFACT_UNAVAILABLE, f"cannot commit evidence {identity}: {exc}",
         ))
+
+    for key, claim in literals.items():
+        try:
+            check_literal(effective, claim, load)
+        except Exception as exc:
+            reject(key, exc)
+
+    for key, alignment in reviews.items():
+        try:
+            check_review(effective, alignment, load)
+        except Exception as exc:
+            reject(key, exc)
 
     for digest in sorted(references):
         try:
@@ -138,6 +171,11 @@ def check_artifact_references(proposal, view, artifacts):
             if binding.get("format") != "persistent-atp-formal-v2-binding-v1":
                 raise ValueError("unsupported v2 run binding")
             request, snapshot = binding["request"], binding["snapshot"]
+            if fields.get("protocol_version") == 2:
+                _check_bound_graph(effective, request, snapshot, digest, load)
+            for proof in effective.edges_to(cert_id, "PROVED_BY"):
+                if proof.src_id != request["claim_id"]:
+                    raise ValueError("certificate request was for a different claim")
             expected = snapshot["result"]["certificate"]["artifact_hash"]
             if (fields.get("artifact_hash") != expected
                     or fields.get("producer_run_id") != request["run_id"]
@@ -221,3 +259,40 @@ def check_artifact_references(proposal, view, artifacts):
         except Exception as exc:
             reject(replay_id, exc)
     return findings
+
+
+def _check_bound_graph(graph, request, snapshot, digest, load):
+    """Compare the committed proof occurrence by occurrence with the provider."""
+    from copy import deepcopy
+    from mathproof.maths_ai_http import MathsAIHTTPFormalATP
+
+    run = graph.node(request["run_id"])
+    if run is None or run.fields.get("provider_binding_artifact") != digest:
+        raise ValueError("certificate lacks the committed run binding")
+    result = deepcopy(snapshot["result"])
+    if _object(load(run.fields["provider_result_artifact"])) != result:
+        raise ValueError("stored result differs from certificate binding")
+    MathsAIHTTPFormalATP._scope_graph(result, request, snapshot["attempts"])
+    root, = graph.edges_from(run.node_id, "HAS_ROOT")
+    if root.dst_id != result["root_state_id"]:
+        raise ValueError("proof root differs from certified occurrence")
+    for state in result["states"]:
+        record = graph.node(state["state_id"])
+        if record is None or any(record.fields.get(k) != v for k, v in state.items()
+                                 if k not in {"state_id", "status"}):
+            raise ValueError("proof state differs from certified occurrence")
+    for edge in result["tactic_edges"]:
+        key = edge["tactic_id"]
+        record = graph.node(key)
+        source, = graph.edges_to(key, "HAS_TACTIC")
+        if (record is None or source.src_id != edge["source_state_id"]
+                or any(record.fields.get(k) != v for k, v in edge.items()
+                       if k not in {"tactic_id", "source_state_id"})):
+            raise ValueError("tactic differs from certified occurrence")
+        required = graph.edges_from(key, "FORMAL_REQUIRES")
+        if sorted((e.fields["child_index"], e.dst_id) for e in required) != list(enumerate(edge["produced_goal_ids"])):
+            raise ValueError("required children differ from certified occurrence")
+        closes = [e.dst_id for e in graph.edges_from(key, "CLOSES_STATE")]
+        leaf = edge["executor_result"] == "lean-accepted" and edge["subgoal_count"] == 0
+        if closes != ([source.src_id] if leaf else []):
+            raise ValueError("closure differs from certified occurrence")

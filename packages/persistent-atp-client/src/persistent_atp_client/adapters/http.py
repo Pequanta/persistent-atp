@@ -265,10 +265,8 @@ class HTTPReceiverAdapter:
 
     @_protocol
     async def get_artifact(self, ref, *, workspace_id):
-        raw = await self._request("GET", "/v2/artifacts/" + self._path(workspace_id, ref.hash))
-        if not isinstance(raw, dict) or set(raw) != {"content_base64"} or not isinstance(raw["content_base64"], str):
-            raise ReceiverProtocolError("invalid artifact response")
-        return base64.b64decode(raw["content_base64"], validate=True)
+        from ..download import download
+        return await download(self._request, "/v2/artifacts/" + self._path(workspace_id, ref.hash), ref)
 
     @_protocol
     async def cancel(self, control):

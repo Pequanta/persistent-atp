@@ -4,7 +4,7 @@ from commit_gate.ops import AddEdge, RemoveEdge, SetField, UpsertNode
 from commit_gate.proposal import Proposal
 from commit_gate.reasons import Reason
 from commit_gate.state import MemoryView
-from commit_gate.validate import validate_proposal
+from commit_gate.validate import check_status_transitions, validate_proposal
 
 def propose(*ops) -> Proposal:
     # Concurrency tokens are mandatory (`check_concurrency_tokens`); these
@@ -89,7 +89,8 @@ class TestStateValidators(unittest.TestCase):
     def test_check_status_transitions_legal(self):
         self.view.add_node("p1/fs1", "FormalState", {"status": "formally-closed"})
         proposal = propose(SetField("FormalState", "p1/fs1", "status", "lean-verified", prior="formally-closed"))
-        self.assertEqual(self.validate(proposal), [])
+        self.assertEqual(list(check_status_transitions(proposal, self.view)), [])
+        self.assertIn(Reason.PROMOTION_WITHOUT_REPLAY, self.validate(proposal))
 
     def test_status_transitions_follow_operation_order(self):
         self.view.add_node("p1/c1", "Claim", {"status": "formally-closed"})

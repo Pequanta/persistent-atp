@@ -149,7 +149,8 @@ def test_incomplete_or_nonexact_review_blocks_without_provider_search(provider, 
         second, _ = service.jobs.submit({'schema_version': 1, 'request_id': 'cycle-2', 'workspace': 'reference',
             'operation': 'proof-cycle', 'arguments': {'proof': proof}})
         assert service.cycles.run(second['operation_id'], proof)['error_code'] == 'EXISTING_FORMALIZATION_REQUIRES_REVIEW'
-        assert len(llm.history) == 2
+        malformed = bool(change.keys() & {"implication_to_target_explicit", "universe_assumptions", "reasoning"})
+        assert len(llm.history) == (3 if malformed else 2)
         assert not service.store.active_leases(proof)
     finally: service.close()
 
@@ -334,3 +335,48 @@ def test_production_intake_projects_draft_edge_and_preserves_review(provider, tm
         assert service.view.edges_from(declaration, 'DRAFTS_CLAIM')
         assert service.view.node(outcome['alignment_id']).fields['lifecycle'] == 'reviewed'
     finally: service.close()
+
+
+def test_gate_checks_exact_managed_review_before_publication(provider, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from commit_gate.canon import canonical_json
+    from commit_gate.reasons import Reason
+
+    service, proof, _ = setup(tmp_path, monkeypatch)
+    commit = service.gate.commit
+    checked = []
+
+    def challenge(proposal):
+        if proposal.worker_class == "alignment-reviewer":
+            before = service.store.head(proof)
+            first, *edges = proposal.ops
+            fields = dict(first.fields)
+            review = json.loads(service.artifacts.get(fields["report_artifact"]))
+            for variant in ("statement_hash", "source_hash", "missing", "relation", "receipt", "environment"):
+                changed = dict(fields)
+                if variant in {"statement_hash", "source_hash"}:
+                    changed[variant] = "sha256:" + "0" * 64
+                elif variant == "missing":
+                    del changed["report_artifact"]
+                else:
+                    report = deepcopy(review)
+                    if variant == "relation":
+                        report["review"]["criteria"]["relation"] = "reformulation"
+                    if variant == "receipt":
+                        report["attempts"][-1]["receipt_hash"] = "sha256:" + "0" * 64
+                    if variant == "environment":
+                        report["environment_hash"] = "sha256:" + "0" * 64
+                    changed["report_artifact"] = service.artifacts.put(canonical_json(report))
+                result = commit(replace(proposal, ops=(replace(first, fields=changed), *edges)))
+                assert not result.accepted
+                assert Reason.ARTIFACT_UNAVAILABLE in {r.reason for r in result.rejections}
+                assert service.store.head(proof) == before
+                checked.append(variant)
+        return commit(proposal)
+
+    monkeypatch.setattr(service.gate, "commit", challenge)
+    try:
+        assert service.cycles.run(admit(service, proof), proof)["cycle_disposition"] == "formal-executed"
+        assert len(checked) == 6
+    finally:
+        service.close()

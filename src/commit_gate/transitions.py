@@ -145,17 +145,18 @@ STATUS_TRANSITIONS: Final[dict[tuple[str, str], dict[str, frozenset[str]]]] = {
 # Fields that can be set in UpsertNode but never changed via SetField.
 # Mapped by node label. Derived from the "Immutable" notes in the schema.
 IMMUTABLE_FIELDS: Final[dict[str, frozenset[str]]] = {
-    "FormalState": frozenset({"goal_text", "exact_hash", "is_theorem"}),
+    "FormalState": frozenset({"goal_text", "exact_hash", "is_theorem", "exact_state_hash",
+                              "environment_hash", "exact_hash_scope", "transposition_eligible"}),
     "TacticApplication": frozenset(
         {
             "tactic_label",
             "tactic_family",
-            "subgoal_count",
+            "subgoal_count", "produced_goal_ids", "tactic_args",
             "executor_result",
             "diagnostic_artifact",
         }
     ),
-    "Claim": frozenset({"claim_text", "tag"}),
+    "Claim": frozenset({"claim_text", "tag", "literal_target_hash", "theorem_spec_artifact", "assumptions"}),
     "FormalDeclaration": frozenset(
         {"lean_name", "lean_type", "lean_value", "module_path", "universe_level"}
     ),
@@ -169,7 +170,7 @@ IMMUTABLE_FIELDS: Final[dict[str, frozenset[str]]] = {
     ),
     "Obstruction": frozenset({"kind", "description", "actor"}),
     "Proof": frozenset({"actor"}),
-    "Alignment": frozenset({"actor"}),
+    "Alignment": frozenset({"actor", "statement_hash", "source_hash", "report_artifact", "relation"}),
     "Attempt": frozenset({"actor", "worker_class"}),
     "Environment": frozenset({"toolchain", "lake_manifest_hash", "mathlib_commit", "environment_hash"}),
     "FormalCheckpoint": frozenset({"epoch_ms", "actor"}),

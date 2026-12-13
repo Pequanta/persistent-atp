@@ -23,6 +23,8 @@ class Reason(StrEnum):
     MISSING_REQUIRED_FIELD = "missing-required-field"
     MISSING_PRIOR_VALUE = "missing-prior-value"
 
+    DEPENDENCY_INVALID = "dependency-invalid"
+    UNSUPPORTED_CLOSURE = "unsupported-closure"
     SUBGOAL_COUNT_MISMATCH = "subgoal-count-mismatch"
     SUBGOAL_DUPLICATED = "subgoal-duplicated"
     SUBGOAL_INDEX_INVALID = "subgoal-index-invalid"

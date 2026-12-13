@@ -16,6 +16,7 @@ from collections import defaultdict
 from typing import Any, Iterator, Mapping
 
 from .ops import UNSET, AddEdge, Op, RemoveEdge, SetField, UpsertNode
+from .graph_integrity import check_graph
 from .formal_runs import check_formal_run_lifecycle
 from .proposal import Proposal
 from .reasons import Reason, Rejection
@@ -266,6 +267,8 @@ def validate_proposal(proposal: Proposal, view: ReadView | None = None) -> list[
         findings.extend(check_claim_replay_evidence(proposal, view))
         findings.extend(check_claim_alignment(proposal, view))
         findings.extend(check_environment_binding(proposal, view))
+        if not findings:
+            findings.extend(check_graph(proposal, view))
 
     return findings
 
@@ -485,7 +488,7 @@ def check_subgoal_conservation(proposal: Proposal) -> Iterator[Rejection]:
                 f"tactic {tactic_id!r} declares no subgoal_count",
                 index,
             )
-        elif declared != len(entries):
+        elif type(declared) is not int or declared != len(entries):
             yield Rejection(
                 Reason.SUBGOAL_COUNT_MISMATCH,
                 f"tactic {tactic_id!r} declares {declared} subgoal(s) "
@@ -501,7 +504,7 @@ def check_subgoal_conservation(proposal: Proposal) -> Iterator[Rejection]:
                 index,
             )
 
-        positions = sorted(pos for _, _, pos in entries if pos is not None)
+        positions = sorted(pos for _, _, pos in entries if type(pos) is int)
         if positions != list(range(len(entries))):
             yield Rejection(
                 Reason.SUBGOAL_INDEX_INVALID,
@@ -556,6 +559,8 @@ def check_executor_result(proposal: Proposal) -> Iterator[Rejection]:
                 index,
             )
 
+        if result == ExecutorResult.LEAN_REJECTED.value and fields.get("status") == "closed":
+            yield Rejection(Reason.EXECUTOR_FAILURE_AS_SUCCESS, f"{tactic_id} was rejected by Lean", index)
         if result in TERMINAL_FAILURE_VALUES:
             if fields.get("status") == TacticStatus.CLOSED.value:
                 yield Rejection(
@@ -636,6 +641,8 @@ def check_annotation_separation(proposal: Proposal) -> Iterator[Rejection]:
             ):
                 closed_targets.setdefault(op.node_id, index)
         elif isinstance(op, UpsertNode):
+            if op.label == "FormalState" and op.fields.get("status") in CLOSED_STATE_VALUES:
+                closed_targets.setdefault(op.node_id, index)
             if op.label == "FormalState" and any(
                 _is_annotation(name) for name in op.fields
             ):
@@ -1139,6 +1146,7 @@ def _reviewed_alignments(
         if (
             fields.get("lifecycle") == AlignmentLifecycle.REVIEWED.value
             and fields.get("verdict") == AlignmentVerdict.ALIGNED.value
+            and fields.get("relation", "exact") == "exact"
         ):
             accepted.add(alignment_id)
     return accepted

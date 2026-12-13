@@ -190,8 +190,10 @@ def test_slow_research_failure_releases_locks_without_committing_candidates(rese
             llm.release.set()
         result = future.result(timeout=5)
     assert result["phase"] == "failed", result
-    expected = "research provider failed" if failure == "provider-error" else "proof changed during research"
-    assert expected in result["summary"]
+    if failure == "provider-error":
+        assert "research provider failed" in result["summary"]
+    else:
+        assert result["error_code"] == "RESEARCH_STALE_AUTHORITY"
     assert service.store.head("p1")[0] == revision
     assert not service.view.list_nodes("p1", "SpeculativeHypothesis")
     assert not service.store.active_leases("p1")
