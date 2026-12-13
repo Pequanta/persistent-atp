@@ -2,7 +2,7 @@
 
 **Acceptance specification · 13 December 2026 · revision 2**
 
-**Status — entry checks implemented, deployment evidence incomplete.** The [implementation log](atp-remediation-log.md#deployment-qualification-results) records the local results. No paired full-stack deployment or release has passed all controls.
+**Status — deployment evidence incomplete.** The [live execution log](atp-remediation-log.md#end-to-end-execution-on-the-paired-candidate) records a verified direct proof, two unsuccessful refinement cases and recovery tests with a receiver correction. No paired full-stack deployment or release has passed all controls.
 
 The decision this specification supports is whether a named installation can accept a theorem through Omega, search and replay it under bounded resources, preserve valid evidence across failures and report only what the journal establishes. A separate benchmark measures whether these features improve solve rate.
 
