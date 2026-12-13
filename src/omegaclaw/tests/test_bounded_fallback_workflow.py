@@ -384,3 +384,23 @@ def test_screen_short_circuits_search_and_audits_the_decision(bounded_case, monk
     decision["evidence"]["candidate_screen"]["types"] = "changed"
     with pytest.raises(ValueError, match="candidate screen"):
         validate_v2_report(offline, audit)
+
+
+def test_equivalent_elaborated_candidate_is_skipped_before_search(bounded_case, monkeypatch):
+    from omegaclaw.deployed_refinement import exported_service
+    service, proof, llm, backend, request = bounded_case
+    policy = configure(bounded_case, monkeypatch, second=False)
+    policy["candidate"] = dict(policy["initial"])
+    request["arguments"]["policy"] = json.dumps(policy)
+    llm.responses[2]["candidates"][0] = candidate("(True)")
+    llm.responses[3]["lean_type"] = "(True)"
+    result = run(bounded_case)
+    audit = json.loads(service.artifacts.get(result["bounded_audit_artifact"]))
+    record, = audit["candidate_chain"][0]["decisions"]
+    assert record["outcome_class"] == "CANDIDATE_ELABORATES_TO_PARENT", record
+    assert result["phase_counts"]["candidate_searches_started"] == {"1": 0}
+    _, offline = exported_service(service.artifacts.get(service._export(proof, "default")["export_artifact"]))
+    assert validate_v2_report(offline, audit)["usage"]["search"] == 1
+    record["evidence"]["elaboration"]["manifest"]["seed"]["locals"].append({"name": "h"})
+    with pytest.raises(ValueError, match="elaboration"):
+        validate_v2_report(offline, audit)

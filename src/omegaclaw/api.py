@@ -139,9 +139,12 @@ def serve(service, token: str, host: str = "127.0.0.1", port: int = 0, *, receiv
                         query.get("cursor", [None])[0]))
                     data = {"events": [to_dict(event) for event in events], "cursor": cursor}
                 elif len(parts) == 4 and parts[:2] == ["v2", "artifacts"]:
-                    content = asyncio.run(receiver.get_artifact(ArtifactRef(parts[3]), workspace_id=parts[2]))
-                    from persistent_atp_client.download import response
-                    data = response(content, query)
+                    ref = ArtifactRef(parts[3])
+                    if hasattr(receiver, "artifact_response"):
+                        data = receiver.artifact_response(ref, parts[2], query)
+                    else:
+                        from persistent_atp_client.download import response
+                        data = response(asyncio.run(receiver.get_artifact(ref, workspace_id=parts[2])), query)
                 else:
                     self._send(404, {"error_code": "NOT_FOUND"})
                     return

@@ -101,3 +101,22 @@ def test_mcts_uses_bounded_issued_examples_and_counts_omissions():
     assert result["examples"][0]["trial"] == 3
     assert len(result["examples"][0]["diagnostic"]) == 512
     assert read_native_search(view, artifacts, "p1/fr-1", max_examples=0)["examples"] == []
+
+
+def test_assignment_inspection_is_diagnostic_and_preserves_order():
+    from mathproof.search_observations import shared_inspections
+    evidence = {"format": "maths-ai-shared-discharge-v1", "producer_attempt": 7, "slot": 1,
+                "holes": [], "universe_holes": False, "lean_name": "m.3", "after_steps": 2, "status": "complete"}
+    summary = {"replay_steps": [{"obligation": [None, 0], "attempt": 7, "children": [[0], [1]]},
+                               {"obligation": [7, 0], "attempt": 8, "children": []}],
+               "trace": {"subgoals": [{"subgoals": []}, {"discharged": True, "obligation": [7, 1],
+                                                          "inspection": evidence}]}}
+    assert shared_inspections(summary) == [evidence]
+    for key, value in (("holes", ["x"]), ("after_steps", 3), ("slot", 2)):
+        previous, evidence[key] = evidence[key], value
+        with pytest.raises(ValueError):
+            shared_inspections(summary)
+        evidence[key] = previous
+    summary["trace"]["subgoals"].reverse()
+    with pytest.raises(ValueError):
+        shared_inspections(summary)

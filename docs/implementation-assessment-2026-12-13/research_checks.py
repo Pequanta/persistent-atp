@@ -4,6 +4,7 @@ from pathlib import Path
 
 from mathproof.search_observations import read_native_search
 from omegaclaw.candidate_screen import screen
+from omegaclaw.elaboration_screen import identity
 from omegaclaw.deployed_refinement import exported_service
 from omegaclaw.evidence_report import classify_export
 
@@ -23,7 +24,8 @@ def attempts(raw):
         goals = [{k: v for k, v in g.items() if k != "name"} for g in report["nodes"][0]["goals"]]
         assert goals and all(g.get("target") for g in goals)
         controls = {k: request[k] for k in ("environment_hash", "budget", "backend", "search_policy", "model_bundle")}
-        rows.append((request, result["budget_used"]["tactic_steps"], goals, controls))
+        manifest = json.loads(service.artifacts.get(result["input_artifact_hash"]))
+        rows.append((request, result["budget_used"]["tactic_steps"], goals, controls, identity(manifest)))
     parent, = [r for r in rows if r[0]["claim_id"] == proof + "/c-1"]
     for row in rows:
         if row is parent:
@@ -32,6 +34,7 @@ def attempts(raw):
         outcome = {"formalization_ready": True, "declaration_id": row[0]["formal_declaration_id"]}
         policy = {"candidate": row[0]["budget"], "initial": parent[0]["budget"]}
         decision = screen(service.view, initial, outcome, policy)
+        assert (row[2:4] == parent[2:4]) == (row[3:] == parent[3:])
         yield row[1], decision, row[2:] == parent[2:]
 
 

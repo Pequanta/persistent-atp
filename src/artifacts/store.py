@@ -122,6 +122,19 @@ class ArtifactStore:
             raise ArtifactCorruptError(f"stored bytes do not match {artifact_hash}")
         return raw
 
+    def read_range(self, artifact_hash, start, length):
+        """Internal transport range. Callers must verify against the original digest."""
+        if not is_valid_hash(artifact_hash) or start < 0 or length < 0:
+            raise ValueError("invalid artifact range")
+        with _translate_errors("read_range"):
+            with self._conn.cursor() as cur:
+                cur.execute("SELECT octet_length(content), substring(content FROM %s FOR %s) "
+                            "FROM artifacts WHERE hash=%s", (start + 1, length, artifact_hash))
+                row = cur.fetchone()
+        if row is None:
+            raise ArtifactNotFoundError(artifact_hash)
+        return row[0], bytes(row[1])
+
     def exists(self, artifact_hash: str) -> bool:
         """Whether something is stored under `artifact_hash`."""
         if not is_valid_hash(artifact_hash):
