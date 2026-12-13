@@ -1,6 +1,6 @@
 # ATP remediation plan and implementation log
 
-The [deployment qualification specification](deployment-qualification.md) defines the phase 1–4 controls and the [v3 budget](deployment-qualification/bounded-v3.json). The [latest implementation results](#deployment-qualification-results) include isolated Docker builds, receiver recreation, native recovery and PostgreSQL measurements. Full deployment qualification remains open.
+The [deployment qualification specification](deployment-qualification.md) defines the phase 1–4 controls and the [v3 budget](deployment-qualification/bounded-v3.json). The [live end-to-end run](#end-to-end-execution-on-the-paired-candidate) passed a direct proof and the recovery checks after a receiver correction. Both refinement cases missed their mathematical targets. Full deployment qualification remains open.
 
 13 December 2026 · [Assessment and reproductions](implementation-assessment-2026-12-13/README.md)
 
@@ -236,3 +236,72 @@ The combined provider passed **87 tests with no skips** using the pinned Mathlib
 The first broad receiver run reported a managed task `InterfaceError` after settlement and an older workflow assertion loaded before the Omega restart case was added. The latter expected one fewer stage. Both tests passed after the lock change and a fresh collection. Both managed Omega paths also passed four consecutive repetitions each. Keep the original failure evidence for comparison.
 
 Local logs and process snapshots are retained under `.runs/deployment-qualification/20261213-entry/`. These controls did not run the full live stack, spend model budget, push a branch, dispatch remote CI or reproduce the installation on a second host. The remaining Q1–Q5 controls must be judged against their individual evidence criteria.
+
+### End-to-end execution on the paired candidate
+
+13 December 2026 · `feat/phase1-4-end-to-end` · run `e2e-20261213t1621z`
+
+The test starts from a clean Git archive of `c1555af`. Its build inventory matches the previous staged source, `39067879e143329a7dcf8584950c2b9672de6a8f3150f499b6a3353c8f2bc0f0`. The execution copy substitutes the run tag for `:local` in Compose and the three launch scripts that invoke images directly. Docker build contexts point at the corresponding tagged inputs. No default image tags, existing projects or adjacent provider edits are used for the test.
+
+The [qualification guide](deployment-qualification.md) defines the evidence. The execution plan and local records live under `.runs/deployment-qualification/e2e-20261213t1621z/`. Keep credentials and original private traces out of Git.
+
+1. Build and inspect all six images. Run reference recreation and the PostgreSQL checks on disposable state.
+2. Validate the pinned GNN bundle, native search, replay and Mathlib reuse. Require actual executions in every declared scope.
+3. Start a fresh database, provider, receiver and binding. Check readiness before attaching the acceptance client and Omega.
+4. Submit `implication` once with a 600-second task deadline. Require the exact target, a settled operation and an independently verified export.
+5. Check one-round real cancellation, then the predeclared v3 `odd_natural_sum` case. Preserve early success as an unexercised second round.
+6. Test lost replay delivery and isolated interruptions. Check original identifiers, costs and terminal evidence.
+7. Run the retained Putnam cases only after the preceding checks pass. Preserve failures and avoid duplicate model calls.
+
+#### Build and runtime checks
+
+| Check | Observed result | Local evidence |
+|---|---|---|
+| Build identity | All six image inventories matched the archived candidate. Native-assets, provider and receiver-production independently matched the effective provider digest `9bd4fbabaad2d5815be362216ceaf134f41356b3cf02f953d84fa2e6bac93447`. | `image-sources.json`, `source.json`, `build/`, `isolation.diff` |
+| Reference and storage | The recreated reference receiver returned identical evidence. All 31 PostgreSQL 18 tests passed with both historical downloads. The live project used the separately pinned PostgreSQL image. | `reference/`, `storage.json`, `storage.log`, `postgres-image-pin.txt` |
+| Native build | Cargo build and test passed. The native library passed 79 MORK tests and 18 gate projection tests. The provider verified the model revision `8aba6262` from a local seed. | `mork-build.json`, `mork-coverage.json`, `model-seed.log` |
+| Native execution | The initial root-run gate failed and was stopped after a targeted reproduction. All four guard cases then passed under the service account. The corrected full gate passed **87 native tests** in 598 seconds. All **five Mathlib reuse checks** passed in 359 seconds. Neither suite skipped a test. | `guard-diagnosis.log`, `guard-default-user.log`, `checked/native/native-provider-coverage.json`, `controlled-reuse/controlled-reuse-coverage.json` |
+| Deployment | The isolated production receiver, PostgreSQL and formal provider became healthy. Initialization, schema and binding exited successfully. An uncached readiness probe returned HTTP 503 with `pending`. The standard bounded probe confirmed both storage and formal readiness after refresh. | `implication/services.json`, `implication/ready.json`, `implication/boot.log` |
+
+**Launcher correction** · The native release script ran the test process as root against read-only checkouts owned by UID 10001. Git rejected their ownership. Lake interpreted the missing dependency origin as a change and attempted to replace packages. [The launcher](../scripts/release-native-acceptance.sh) now grants the provider user a newly created report file and runs the tests with the image's default identity. This keeps Git ownership checks and read-only volumes intact. The [workflow regression](../src/omegaclaw/tests/test_release_workflow.py) checks the invocation and parses each shell entrypoint separately. All 67 release workflow and assessment tests passed. The host-side fix is `64e6f10`. The application images tested here remain `c1555af`. Release qualification of a later checkout requires new matching image inventories.
+
+#### Live results
+
+The runs use DeepSeek `deepseek-flash` and the `constructed-best-first-v1` provider with `Init,Mathlib`. Each independent case has its own Compose project, journal and artifact database. Only the verified model volume is shared.
+
+| Case | Result | Evidence |
+|---|---|---|
+| Implication | **Pass.** Omega delivered the exact theorem. The parent verified on its first attempt with four of 48 steps, zero research generations and one independently verified replay. The recovered export and final receiver report agreed at revision 10. | `implication/offline-check.json`, `implication/provider-after-case.json` |
+| One-round real cancellation | **Failed verification.** The parent and candidate each exhausted 48 steps. One generation produced the lemma `(a - b) * c = 0` under the parent assumptions. The task settled at revision 20 with `CANDIDATE_NOT_VERIFIED`, no replay and no parent retry. The offline audit confirmed the input, original operations, journal, policy and 96 charged steps. | `refinement/offline-check.json`, `refinement/provider-after-case.json` |
+| Two-round odd-number sum | **Parent unverified.** The deployed `bounded-v3` path admitted three cycles and two generations. All five searches settled in order with 48, 2, 48, 6 and 48 steps. The two lemmas had distinct certificates and verified replays. The final parent received both and exhausted its allowance. The journal ended at revision 48 with `PARENT_REMAINS_UNVERIFIED`, 152 search steps and three replay steps. No successful parent use audit was possible. | `two-round/offline-check.json`, `two-round/incomplete-rounds.json`, `two-round/snapshots/` |
+| Lost replay response | **Pass.** The fault proxy withheld the completed response. The receiver and provider were recreated against the original volumes. The same replay receipt settled the verified proof with one provider replay, four search steps and one replay step. | `replay/replay-recovery-check.json`, `replay/replay-delivery-fault.json` |
+
+In a separate offline diagnostic, the exact generated candidate declaration compiled under the pinned Lean installation with `intro a b c _ h` followed by `rw [sub_mul, h, sub_self]`. This isolates a proof search miss within the assigned budget. The manual proof remains outside the task and journal. It supplies no verification credit. See `refinement/ManualDiagnostic.lean` and `refinement/manual-lean.log`.
+
+The v3 audit independently reconstructed both generation receipts, distinct obstruction contexts, selection order, candidate replay records and cumulative lemma bindings. The first lemma showed that the sum over an empty range is zero squared. The second showed that the same sum is zero, with an unused natural-number binder. Both recorded plans explicitly left the induction step open. [Candidate selection](../src/omegaclaw/research_rounds.py) checks normalized wording and plan structure. Neither proposal incurred a selection exclusion. A useful next experiment would rank candidates by coverage of the unsolved induction step, retaining both verified lemmas and the exact replay and use requirements. A wording comparison alone cannot establish mathematical equivalence.
+
+#### Interruption tests and settlement defect
+
+The first live Omega interruption preserved the original provider attempt. On the logarithm task, the initial search exhausted 48 steps. The candidate and parent subsequently obtained certificates in 40 and four steps, respectively. The journal recorded a verified claim at revision 28. The gate rejected the final bounded audit with `artifact-unavailable`. The public operation returned `BOUNDED_REFINEMENT_REQUIRES_RECONCILIATION`. This is an **unsettled execution** and a failed acceptance case. The interruption alone does not explain the rejection.
+
+The [MORK snapshot](../mork/backend/view.py) enumerated proof-prefixed nodes and edges. Two linked content hashes fell outside that enumeration. Rechecking the verified parent during audit publication therefore lacked the refinement and use-audit nodes. The [memory view](../src/commit_gate/state.py) retained them. The fix in `2cd3680` copies only the referenced artifact endpoints into the proof snapshot. [Dependency validation](../src/commit_gate/dependencies.py) reports an absent artifact explicitly and still refuses incomplete evidence.
+
+- The same rejection reproduced offline with the original journal revision, rejected proposal and content-checked unpublished report. Only the isolated project’s PostgreSQL service was briefly restarted for a read-only lookup. The original journal and rejected proposal remain unchanged.
+- With the correction, the original proposal validated. Changing the report bytes caused rejection without advancing the journal. A fresh fenced proposal committed the original report at revision 29 **on a disposable copy only**. The rebuilt receiver repeated this control with networking disabled. See `omega/gate-before.json`, `omega/gate-after.json` and `corrected/container-audit-recheck.json`.
+- The [snapshot regression](../mork/tests/test_backend.py) checks linked evidence, unrelated-proof isolation and stability after a later field change. The MORK and commit gate tests passed **512 tests and 92 subtests** against the exact native library in the measured images.
+- For the interruption follow-ups, the production receiver image and its schema initializer used `2cd3680`. The provider, native assets, installation initializer, Omega and acceptance client retained the original candidate. The receiver inventory, installed Python module hashes and provider digest were checked. This isolates the receiver change. A uniform release rebuild remains outstanding.
+
+| Interruption | Observed behavior | Verdict |
+|---|---|---|
+| Omega, initial run | The original attempt survived. The final bounded audit failed after parent verification. | Failed, retained under `omega/` |
+| Omega, corrected receiver | Reconnected and settled at revision 20 with the original references, budget and attempt. The new candidate was unverified. This trial exercised restart handling. The isolated journal replay above exercised the verified-parent path. | Recovery passed, `corrected/omega/` |
+| Receiver, corrected image | Four unavailable observations preceded reconnection. The task settled at revision 20. The parent and candidate each used their own 48-step reservation. The original native attempt, reference and budget survived. The candidate remained unverified. | Recovery passed, `corrected/receiver/` |
+| Provider, recovery disabled | The interrupted attempt had no exact cost. It consumed all 48 reserved steps with no certificate, replay or replacement attempt. The task settled at revision 8 with `INITIAL_ATTEMPT_UNVERIFIED`. | Conservative recovery passed, `corrected/provider/` |
+
+All three corrected cases passed their identity and budget checks and independent export reconstruction. The separate focused regression run passed 130 tests. The operational recovery criteria allow an unverified mathematical outcome. The trained-provider checkpoint restoration control with recovery enabled remains a separate exercise.
+
+#### Execution decision
+
+**Hold the Putnam regression.** The planned prerequisite was successful live refinement. The cancellation candidate lacked a proof, and both odd-sum candidates addressed the base case while the parent still required induction. Increasing the allowance or repeating until a stochastic pass would change the interpretation of this run. Preserve these traces as failure cases for search and candidate selection. Repeat both predeclared controls on a uniform build after the fixes.
+
+The private evidence index is `.runs/deployment-qualification/e2e-20261213t1621z/index.json`. It records each case, build identities and SHA-256 digests. The eight live tasks used the configured DeepSeek API. Monetary charges were not measured. All test containers stopped, port 8765 was released and the existing `:local` image tags were unchanged. The test images, volumes and evidence remain local for inspection. No remote CI, second-host reproduction, public push or deployment promotion was performed.

@@ -172,6 +172,13 @@ class MorkView:
             for node in self.nodes(proof_id):
                 clone.add_node(node.node_id, node.label, node.fields)
             for edge in self.edges(proof_id):
+                # Content-addressed artifacts have no proof prefix. Include
+                # only the endpoints referenced by this proof's own edges.
+                for endpoint in (edge.src_id, edge.dst_id):
+                    if endpoint.startswith("sha256:") and clone.node(endpoint) is None:
+                        artifact = self.node(endpoint)
+                        if artifact is not None and artifact.label == "Artifact":
+                            clone.add_node(endpoint, artifact.label, artifact.fields)
                 clone.add_edge(
                     edge.rel_type,
                     edge.src_id,

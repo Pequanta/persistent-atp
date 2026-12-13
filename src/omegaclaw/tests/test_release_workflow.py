@@ -21,9 +21,39 @@ def test_release_workflow_keeps_live_checks_explicit_and_preserves_failure_evide
 
 def test_release_shell_entrypoints_parse_and_replay_proxy_supports_put():
     scripts = ['release-native-acceptance.sh', 'release-live-acceptance.sh', 'test-container-replay-delivery.sh']
-    subprocess.run(['bash', '-n', *[str(ROOT / 'scripts' / s) for s in scripts]], check=True)
+    for script in scripts:
+        subprocess.run(['bash', '-n', str(ROOT / 'scripts' / script)], check=True)
     module = ast.parse((ROOT / 'scripts/replay-delivery-proxy.py').read_text())
     assert any(isinstance(node, ast.FunctionDef) and node.name == 'do_PUT' for node in ast.walk(module))
+
+
+def test_native_gate_uses_provider_identity_for_read_only_lean_checkouts(tmp_path):
+    import os
+    import shutil
+    scripts = tmp_path / 'scripts'
+    scripts.mkdir()
+    shutil.copyfile(ROOT / 'scripts/release-native-acceptance.sh', scripts / 'release-native-acceptance.sh')
+    for name in ('build-containers.sh', 'test-container-mathlib-reuse.sh'):
+        (scripts / name).write_text('exit 0\n')
+    docker = tmp_path / 'docker'
+    docker.write_text('''#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *"provider -c "*)
+    [[ "$*" == *"--entrypoint python"* && "$*" == *"native-provider-coverage.json"* ]]
+    touch "$PWD/report-prepared" ;;
+  *"provider native-test")
+    [[ -f "$PWD/report-prepared" && "$*" != *"--user"* && "$*" != *"--entrypoint"* ]]
+    touch "$PWD/test-ran" ;;
+esac
+''')
+    docker.chmod(0o755)
+    env = {**os.environ, 'PATH': str(tmp_path) + os.pathsep + os.environ['PATH'],
+           'PERSISTENT_ATP_PYTHON': 'true', 'PERSISTENT_ATP_DB_PASSWORD': 'fixture',
+           'COMPOSE_PROJECT_NAME': 'atp-acceptance-release-fixture'}
+    subprocess.run(['bash', str(scripts / 'release-native-acceptance.sh'), str(tmp_path / 'results')],
+                   env=env, check=True, timeout=10)
+    assert (tmp_path / 'test-ran').is_file()
 
 
 def test_live_release_collects_and_stops_each_case_before_next_start(tmp_path):

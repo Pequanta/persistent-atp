@@ -24,8 +24,17 @@ docker run --rm --network none --read-only --entrypoint cat persistent-atp/recei
 "${compose[@]}" run --rm binding-init
 "${compose[@]}" exec -T provider cat /opt/atp/native/evidence/lean-build.json > "$evidence/lean-build.json"
 docker stats --no-stream --format '{{json .}}' > "$evidence/container-stats.jsonl"
+# Lake interrogates the read-only Git checkouts owned by the provider user.
+# Give that user the report file without changing ownership of the host directory.
 mkdir -p "$evidence/native"
-"${compose[@]}" run --rm --no-deps --user 0:0 -v "$evidence/native:/evidence" provider native-test
+"${compose[@]}" run --rm --no-deps --user 0:0 --entrypoint python \
+  -v "$evidence/native:/evidence" provider -c '
+import os, pwd
+user = pwd.getpwnam("atp")
+with open("/evidence/native-provider-coverage.json", "xb") as report:
+    os.fchown(report.fileno(), user.pw_uid, user.pw_gid)
+'
+"${compose[@]}" run --rm --no-deps -v "$evidence/native:/evidence" provider native-test
 bash scripts/test-container-mathlib-reuse.sh "$evidence/controlled-reuse"
 docker image inspect persistent-atp/native-assets:local persistent-atp/provider:local \
   persistent-atp/receiver-production:local persistent-atp/acceptance:local > "$evidence/images.json"

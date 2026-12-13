@@ -119,6 +119,27 @@ class TestMorkViewNodes(unittest.TestCase):
     def test_unwritten_node_reads_as_none(self):
         self.assertIsNone(self.view.node(self.id_for("nobody")))
 
+    def test_snapshot_retains_referenced_use_audit_without_other_proof_artifacts(self):
+        from hashlib import sha256
+        claim = self.id_for("c-1")
+        link = self.id_for("use-audit")
+        audit = "sha256:" + sha256(link.encode()).hexdigest()
+        other = "sha256:" + sha256((link + "-other").encode()).hexdigest()
+        fields = {"artifact_hash": audit, "format": "persistent-atp-lemma-use-audit-v1"}
+        self.view.add_node(claim, "Claim", {"status": "lean-verified"})
+        self.view.add_node(audit, "Artifact", fields)
+        self.view.add_node(other, "Artifact", {"artifact_hash": other})
+        self.view.add_edge("HAS_ARTIFACT", claim, audit, link)
+        self.view.add_edge("HAS_ARTIFACT", "other-proof/c-1", other, "other-proof/use-audit")
+        self.view.record_projected(self.proof, 28)
+        revision, snapshot = self.view.snapshot(self.proof)
+        self.assertEqual(revision, 28)
+        self.assertEqual(snapshot.node(audit), self.view.node(audit))
+        self.assertIsNone(snapshot.node(other))
+        self.assertIsNone(snapshot.edge("other-proof/use-audit"))
+        self.view.set_field(audit, "format", "changed-after-snapshot")
+        self.assertEqual(snapshot.node(audit).fields, fields)
+
     def test_add_node_then_read_it_back(self):
         self.view.add_node(self.id_for("s1"), "FormalState", {"status": "open"})
         node = self.view.node(self.id_for("s1"))

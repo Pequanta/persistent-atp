@@ -94,6 +94,8 @@ def check_supplied_use(graph, cert_id, fields, receipt, load):
                 "source_hash": "sha256:" + hashlib.sha256(native["source"].encode()).hexdigest()}
             for attached in graph.edges_from(claim.node_id, "HAS_ARTIFACT"):
                 node = graph.node(attached.dst_id)
+                if node is None or node.label != "Artifact":
+                    raise ValueError("missing parent evidence artifact: " + attached.dst_id)
                 if node.fields.get("format") != "persistent-atp-lemma-use-audit-v1":
                     continue
                 audit = json.loads(load(node.node_id))
