@@ -33,8 +33,8 @@ binding fails instead of changing pending requests' interpretation.
 
 The manifest pins Python base images, PostgreSQL, Omega/PeTTa, Lean, Mathlib,
 Pantograph, MORK, Rust, the provider base, two ordered patches and model/tokenizer assets.
-The native build runs Rust tests and requires 97 native Python tests with no
-skips. Build logs are necessary evidence; file presence is not a passing gate.
+The native build runs Rust tests and requires the MORK and gate projection
+Python suites to execute without skips. Retain the build logs and actual counts.
 
 ```bash
 bash scripts/build-containers.sh
