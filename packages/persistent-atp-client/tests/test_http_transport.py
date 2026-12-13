@@ -226,3 +226,42 @@ def test_missing_optional_transport_dependency_is_an_explicit_blocker(monkeypatc
     monkeypatch.setattr(builtins, "__import__", without_httpx)
     with pytest.raises(ImportError, match=r"persistent-atp-client\[http\]"):
         HTTPReceiverAdapter("http://127.0.0.1:8765", "token")
+
+
+@pytest.mark.parametrize("fault", ["transient", "missing", "corrupt", "oversized", "wrong-root"])
+def test_multipart_integrity_and_recovery(transport, monkeypatch, fault):
+    import persistent_atp_client.download as codec
+    from persistent_atp_client.errors import HashMismatch
+    monkeypatch.setattr(codec, "INLINE_LIMIT", 10)
+    monkeypatch.setattr(codec, "PART_SIZE", 6)
+    data = b"one___two___three"
+    ref = ArtifactRef(codec.digest(data), len(data))
+    requests = []
+
+    def handler(request):
+        part = request.url.params.get("part")
+        if part is None:
+            manifest = codec.response(data, {"parts": ["1"]})
+            if fault == "oversized":
+                manifest["size"] = codec.MAX_DOWNLOAD + 1
+            if fault == "wrong-root":
+                manifest["parts"] = codec.response(data.upper(), {"parts": ["1"]})["parts"]
+            return httpx.Response(200, json=manifest)
+        requests.append(part)
+        if part == "1":
+            if fault == "transient" and requests.count(part) == 1:
+                raise httpx.ReadError("interrupted")
+            if fault == "missing":
+                return httpx.Response(200, json={})
+        body = data.upper() if fault == "wrong-root" or (fault == "corrupt" and part == "1") else data
+        return httpx.Response(200, json=codec.response(body, {"part": [part]}))
+
+    async def scenario():
+        client = AsyncClient(transport(handler))
+        if fault == "transient":
+            assert await client.get_artifact(ref, workspace_id="lab") == data
+            assert requests == ["0", "1", "1", "2"]
+        else:
+            with pytest.raises((HashMismatch, ReceiverProtocolError)):
+                await client.get_artifact(ref, workspace_id="lab")
+    asyncio.run(scenario())

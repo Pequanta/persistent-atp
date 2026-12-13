@@ -317,8 +317,9 @@ class AsyncClient:
         return ref
 
     async def get_artifact(self, ref: ArtifactRef, *, workspace_id: str) -> bytes:
+        from .download import MAX_DOWNLOAD
         data = await self._port.get_artifact(ref, workspace_id=workspace_id)
-        if type(data) is not bytes or len(data) > 16 * 1024 * 1024 or "sha256:" + hashlib.sha256(data).hexdigest() != ref.hash:
+        if type(data) is not bytes or len(data) > MAX_DOWNLOAD or "sha256:" + hashlib.sha256(data).hexdigest() != ref.hash:
             raise HashMismatch("downloaded artifact bytes do not match reference")
         if ref.size_bytes is not None and len(data) != ref.size_bytes:
             raise HashMismatch("downloaded artifact size does not match reference")
