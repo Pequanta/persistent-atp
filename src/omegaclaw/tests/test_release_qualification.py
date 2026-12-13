@@ -8,6 +8,8 @@ import pytest
 
 from omegaclaw.release_qualification import CORE_JOBS, NATIVE_MINIMUMS, REUSE_MINIMUMS, collect_ci, qualify, reproduce
 from omegaclaw.deployment_manifest import IMAGE_TAGS
+from omegaclaw.provider_inventory import INVENTORY
+from omegaclaw.two_round_qualification import POLICY
 
 
 def coverage(minimums):
@@ -16,11 +18,12 @@ def coverage(minimums):
 
 
 def reports():
-    files = {'src/test.py': '1' * 64}
+    files = {'src/test.py': '1' * 64, INVENTORY: '2' * 64, POLICY: '3'*64,
+             'fixtures/proof_probe/truth.json': '4'*64}
     source = {'format': 'persistent-atp-image-source-v1', 'scope': 'build-and-release-inputs-v1', 'files': files,
         'sha256': hashlib.sha256(json.dumps(files, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
     images = {'format': 'persistent-atp-built-image-sources-v1', 'passed': True, 'source': source,
-        'images': {role: {'tag': tag, 'image_id': 'sha256:' + f'{i:064x}', 'source': source}
+        'images': {role: {'tag': tag, 'image_id': 'sha256:' + f'{i:064x}', 'provider_sha256': source['files'][INVENTORY], 'source': source}
             for i, (role, tag) in enumerate(IMAGE_TAGS.items(), 1)}}
     baseline = {'format': 'persistent-atp-installation-reproduction-v1', 'commit': 'a' * 40,
         'source': source, 'image_sources': deepcopy(images), 'manifest_sha256': 'manifest', 'execution_status': 'passed',
@@ -38,6 +41,12 @@ def reports():
     release['release_evidence'] = {'source': baseline['source'], 'live_status': {'execution_status': 'passed'}, 'image_sources': deepcopy(images)}
     release['release_evidence']['native_execution'] = deepcopy(baseline['native_execution'])
     release['release_evidence']['live_checks'] = {
+        'two_round': {'format': 'persistent-atp-two-round-v1', 'source_sha256': source['sha256'],
+            'case': 'truth', 'spec_sha256': '4'*64, 'policy_sha256': '3'*64, 'proof_id': 'p2', 'revision': 17,
+            'event_hash': 'sha256:' + '1'*64, 'export_sha256': 'sha256:' + '8'*64,
+            'usage_audit_artifact': 'sha256:' + '2'*64, 'cycles_used': 3, 'research_used': 2,
+            'claim_ids': ['p2/c-2', 'p2/c-3', 'p2/c-1'], 'certificate_ids': ['cert1','cert2','cert3'],
+            'replay_ids': ['r1','r2','r3'], 'research_requests': ['req1','req2'], 'research_contexts': ['a','b']},
         'refinement': {'passed': True,
             'final': {'proof_id': 'p', 'formal_verified': True, 'execution_settled': True,
                 'cycles_used': 2, 'research_used': 1, 'revision': 10, 'event_hash': 'sha256:' + '1' * 64,
@@ -53,7 +62,7 @@ def reports():
             'automatic_replacement_replay': False, 'execution_settled': True},
         **{target: {'passed': True, 'target': target, **{key: True for key in ('identity_preserved',
             'no_replacement_attempt', 'budget_preserved', 'task_identity_preserved', 'original_operation_refs_preserved')}}
-            for target in ('receiver', 'provider')}}
+            for target in ('omega', 'receiver', 'provider')}}
     return baseline, other, ci, release
 
 
@@ -71,7 +80,15 @@ def test_matching_source_remote_ci_and_distinct_machine_can_be_assessed():
     lambda b, r, c, l: l['release_evidence']['live_status'].update(execution_status='not-requested'),
     lambda b, r, c, l: l['release_evidence'].update(source={'sha256': 'changed'}),
     lambda b, r, c, l: r.update(measurements={}),
+    lambda b, r, c, l: l['release_evidence']['live_checks'].pop('two_round'),
+    lambda b, r, c, l: l['release_evidence']['live_checks'].pop('omega'),
+    lambda b, r, c, l: l['release_evidence']['live_checks']['two_round'].update(cycles_used=2),
+    lambda b, r, c, l: l['release_evidence']['live_checks']['two_round'].update(replay_ids=['r','r','s']),
+    lambda b, r, c, l: l['release_evidence']['live_checks']['two_round'].update(policy_sha256='9'*64),
+    lambda b, r, c, l: l['release_evidence']['live_checks']['two_round'].update(research_requests=['one']),
     lambda b, r, c, l: r.pop('image_sources'),
+    lambda b, r, c, l: r['image_sources']['images']['provider'].pop('provider_sha256'),
+    lambda b, r, c, l: l['release_evidence']['image_sources']['images']['receiver-production'].update(provider_sha256='3'*64),
     lambda b, r, c, l: l['release_evidence'].pop('image_sources'),
     lambda b, r, c, l: r['image_sources']['images']['provider'].update(source={'sha256': 'stale'}),
     lambda b, r, c, l: l['release_evidence']['image_sources']['images'].pop('omega'),
@@ -104,13 +121,23 @@ def test_failed_installation_writes_an_explicit_evidence_record(tmp_path, monkey
     assert json.loads((tmp_path / 'reproduction/reproduction.json').read_text()) == report
 
 
-def test_release_ci_collection_retains_actual_built_image_inventories():
+@pytest.mark.parametrize('corrupt', [False, True])
+def test_release_ci_collection_retains_actual_built_image_inventories(monkeypatch, corrupt):
     import hashlib
     import io
     import zipfile
     _, _, _, release = reports()
+    expected = release['release_evidence']['live_checks']['two_round']
+    # Exercise archive binding here. The native round controls rebuild real exports.
+    def recheck(read, source):
+        assert source == release['release_evidence']['source']
+        assert read('proof-export.json') == b'fixture'
+        return expected
+    monkeypatch.setattr('omegaclaw.release_qualification.assess_two_round', recheck)
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, 'w') as archive:
+        archive.writestr('live/two-round/proof-export.json', b'fixture')
+        archive.writestr('live/two-round/two-round.json', json.dumps({} if corrupt else expected))
         for name, value in [('source.json', release['release_evidence']['source']),
                 ('live-status.json', release['release_evidence']['live_status']),
                 ('native/image-sources.json', release['release_evidence']['image_sources']),
@@ -118,7 +145,7 @@ def test_release_ci_collection_retains_actual_built_image_inventories():
                 ('native/controlled-reuse/controlled-reuse-coverage.json', release['release_evidence']['native_execution']['controlled_reuse']),
                 *[('live/' + stage + '/' + name, release['release_evidence']['live_checks'][stage])
                     for stage, name in [('refinement', 'report.json'), ('replay', 'replay-recovery-check.json'),
-                        ('receiver', 'restart-check.json'), ('provider', 'restart-check.json')]]]:
+                        ('omega', 'restart-check.json'), ('receiver', 'restart-check.json'), ('provider', 'restart-check.json')]]]:
             archive.writestr(name, json.dumps(value))
     raw = stream.getvalue()
     def api(command, **kwargs):
@@ -130,7 +157,12 @@ def test_release_ci_collection_retains_actual_built_image_inventories():
                 'digest': 'sha256:' + hashlib.sha256(raw).hexdigest()}]}
         else: value = release['run']
         return json.dumps(value).encode()
+    if corrupt:
+        with pytest.raises(ValueError, match='reconstructed evidence'):
+            collect_ci('owner/repo', 42, execute=api)
+        return
     result = collect_ci('owner/repo', 42, execute=api)
+    assert result['release_evidence']['live_checks']['two_round'] == expected
     assert result['release_evidence']['image_sources'] == release['release_evidence']['image_sources']
 
 
@@ -148,7 +180,7 @@ def test_reproduction_checks_built_images_before_marking_installation_passed(tmp
             path.write_text(json.dumps(coverage(NATIVE_MINIMUMS if name.startswith('native/') else REUSE_MINIMUMS)))
         source = source_identity(root)
         images = {'format': 'persistent-atp-built-image-sources-v1', 'passed': True, 'source': source,
-            'images': {role: {'tag': tag, 'image_id': 'sha256:' + f'{i:064x}', 'source': source}
+            'images': {role: {'tag': tag, 'image_id': 'sha256:' + f'{i:064x}', 'provider_sha256': source['files'][INVENTORY], 'source': source}
                 for i, (role, tag) in enumerate(IMAGE_TAGS.items(), 1)}}
         if stale_image: images['images']['provider']['source'] = {'sha256': 'old'}
         (output / 'image-sources.json').write_text(json.dumps(images))

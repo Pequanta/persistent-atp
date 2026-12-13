@@ -327,7 +327,7 @@ def main(argv=None):
     run.add_argument('--expect',choices=EXPECTATIONS,default='operational',help='evidence required for exit status 0')
     run.add_argument('--expect-reason',help='optional exact terminal reason required by the case')
     run.add_argument('--restart',choices=RESTARTS,default='none',help='optional coordinator recovery scenario')
-    run.add_argument('--budget',type=Path,help='operator-supplied bounded-v1 policy JSON')
+    run.add_argument('--budget',type=Path,help='operator-supplied bounded refinement policy JSON')
     run.add_argument('--output',default='.runs/omega-live-mathlib');run.add_argument('--omega-source',required=True)
     run.add_argument('--provider',choices=('DeepSeek','ASIOne'),default='DeepSeek');run.add_argument('--timeout',type=int,default=600)
     for name in ('execute','recover'):sub.add_parser(name).add_argument('output',type=Path)

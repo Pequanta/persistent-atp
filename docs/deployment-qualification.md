@@ -1,8 +1,8 @@
 # Deployment qualification for Persistent ATP phases 1–4
 
-**Proposed acceptance specification · 13 December 2026 · revision 1**
+**Acceptance specification · 13 December 2026 · revision 2**
 
-**Status — blocked before deployment.** Two integration gaps prevent the current release scripts from exercising the paired phase 4 code. The release assessor also needs supplemental evidence for two research rounds. No live deployment has been assessed against this specification.
+**Status — entry checks implemented, deployment evidence incomplete.** The [implementation log](atp-remediation-log.md#deployment-qualification-results) records the local results. No paired full-stack deployment or release has passed all controls.
 
 The decision this specification supports is whether a named installation can accept a theorem through Omega, search and replay it under bounded resources, preserve valid evidence across failures and report only what the journal establishes. A separate benchmark measures whether these features improve solve rate.
 
@@ -12,20 +12,24 @@ For local qualification, pass three entry checks and 20 controls on one isolated
 
 ## 1. Candidate and entry checks
 
-The assessed source baselines are the local `feat/atp-phase4-research` branches. Record the **actual** qualification commits after packaging or harness changes. Keep the following revisions as the comparison points.
+The original source baselines were the local `feat/atp-phase4-research` branches. Record the **actual** qualification commits after packaging or harness changes. Keep the following revisions as the comparison points.
 
 | Checkout | Phase 4 baseline |
 |---|---|
 | Receiver, client and Omega integration | `15503b215ac03614192cf3e2d4fc2ef53840ce56` |
 | Mathematics-ai-atp provider | `2a246104903081298659235bd704434f7665a4ec` |
 
-| ID | Finding at baseline | Required evidence before proceeding |
+| ID | Finding at baseline, before the implementation | Required evidence before proceeding |
 |---|---|---|
 | Q0.1 | The [runtime manifest](../deploy/runtime-manifest.json) selects provider `a0e35e090c14bd36147ca651aebdae5c4f771495`. The [build](../deploy/build-assets.py) fetches that revision and applies ordered patches. It never copies the adjacent working tree. The existing manifest passes its own input check. | Package the intended provider through a reproducible pin or reconciled patch series. Preserve the constructed-action, guard and replay behavior required by the native tests. Check the lockfile, patch inputs and final file hashes **inside the built provider** against the reviewed target. Explain every difference, including any local policy or retrieval edits. A matching receiver inventory alone cannot prove provider identity. |
 | Q0.2 | [The acceptance task builder](../src/omegaclaw/probe_inputs.py) emits `bounded-v1` for a v3 policy with three parent attempts and two generations. [Omega](../src/omegaclaw/frameworks/tasks.py) rejects those limits under v1. | Verify v1, v2 and v3 round trips through the packaged client. For v3 verify that the Omega frame carries `bounded-v3`, `max_cycles=3` and `max_research=2`. The receiver must admit version 3 with identical allowances and budgets. Reject mismatches before model or search work. |
 | Q0.3 | [The release assessor](../src/omegaclaw/release_qualification.py) requires one candidate, two parent attempts and one research generation. The [v3 assessor](../src/omegaclaw/round_evidence.py) accepts successful runs after either round. | Keep the existing one-round release control. Add a separate two-round assertion over the original operations, checked export and generation receipts. A successful early exit cannot satisfy the two-round case. |
 
-Q0.1 blocks claims about the paired provider. Q0.2 blocks v3 through the standard acceptance client. Q0.3 blocks a complete phase 4 sign-off using the existing release verdict alone. Independent storage, reference and negative controls may proceed.
+### Changes to the candidate
+
+- **Q0.1** uses [runtime manifest v2](../deploy/runtime-manifest.json). The build fetches upstream `dc98ed22a4e1aa330c2ed28303bc75ea595a6310` and applies [the phase patch](../patches/mathematics-ai-atp/phase4-provider.patch). The package, project metadata and lockfile must match the committed provider above. The [construction patch](../patches/mathematics-ai-atp/phase4-construction.patch) adds constructed actions, local applications, nonprogress checks, Lean support and tests. It preserves both the neural queue and reserved actions across restoration. Phase 4 already supplies replay operations. The [final inventory](../patches/mathematics-ai-atp/phase4-inventory.json) records every measured path. The build excludes uncommitted provider policy, retrieval, dependency and scheduling changes. It checks both hashes and the release runner remeasures the three images containing the provider by immutable ID.
+- **Q0.2** derives the marker from the validated policy. The [offline check](../scripts/check-acceptance-policies.py) covers Omega admission and SDK serialization for v1–v3. The live case must also show the installed receiver admitting the precise limits.
+- **Q0.3** adds [two-round verification](../src/omegaclaw/two_round_qualification.py) to release execution and archive collection. The one-round case remains mandatory. Missing original inputs, operations or export prevent qualification. A verified first retry stops search and leaves the second round unexercised.
 
 ## 2. Runtime boundary and isolation
 
@@ -91,7 +95,7 @@ Start a fresh case per fault. Capture the receiver operation and provider attemp
 | Q4.4 | In isolated copies test a changed frontier digest, environment, profile or model, an expired deadline, a pending tactic and two competing owners. | No incompatible or expired continuation. At most one owner writes. Unknown native cost consumes the original reservation. A checkpoint awaiting verification requires independent reconciliation. No pending work counts as closure. |
 | Q4.5 | Drop a completed replay response and recreate the receiver and provider. Separately simulate unavailable receipt lookup, then recovery. | Reconcile the same replay ID and request to one terminal receipt. Exactly one native replay. Unknown delivery retains the reservation and cannot promote or silently retry. No task can claim successful settlement while work is uncertain. |
 
-For Q4.3 observe `/var/lib/atp/provider/formal/frozen-frontiers/` on the provider state volume. Use the [process control](implementation-assessment-2026-12-13/provider_restart_control.py) as the deterministic oracle. Its 16-step example charges three trial steps, one reconstruction step and three internal verification steps, leaving nine. A trained-model run can take a different path. It must reconcile its own counters and show actual continuation before the original deadline. Independent replay has its own allowance. The standard [restart watcher](../scripts/test-container-restart.sh) checks an active attempt and identity preservation. Q4.3 additionally requires a checkpoint-aware trigger and queue comparison.
+For Q4.3 observe `/var/lib/atp/provider/formal/frozen-frontiers/` on the provider state volume. Use the [process control](implementation-assessment-2026-12-13/provider_restart_control.py) as the deterministic oracle. Its 16-step example charges three trial steps, one reconstruction step and three internal verification steps, leaving nine. A trained-model run can take a different path. It must reconcile its own counters and show actual continuation before the original deadline. Independent replay has its own allowance. The [restart watcher](../scripts/test-container-restart.sh) has a separate `frontier` mode that checks the stopped checkpoint, reconstructed prefix, next queued action, original reservation and final outcome.
 
 ### Q5 · Phase 4 research and reuse
 
@@ -116,101 +120,91 @@ No claim covers multi-host takeover, automatic cross-proof invalidation, an impr
 
 ## 5. Execution guide
 
-Run from a clean, pinned receiver checkout. Use the installed locked environment. For container runs, export a unique lowercase `RUN_ID` and a disposable `PERSISTENT_ATP_DB_PASSWORD`. Provision the assets or arrange access to the manifest sources. The first block is read-only with respect to the application. Its final assertion is **expected to fail at the assessed baseline**.
-
-```bash
-export PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1
-export PATH="$PWD/.venv/bin:$PATH"
-export PYTHONPATH=src:packages/persistent-atp-client/src
-.venv/bin/python -m omegaclaw.deployment_manifest \
-  --manifest deploy/runtime-manifest.json --root . check --require-build-inputs
-.venv/bin/python - <<'PY'
-from omegaclaw.probe_inputs import read_json, task_request
-policy = read_json("docs/deployment-qualification/bounded-v3.json")[1]
-spec = read_json("fixtures/proof_probe/truth.json")[1]
-task = task_request(spec, "reference", 600, policy=policy)
-assert task["refinement_budget"] == policy
-assert (task["refinement_policy"], task["max_cycles"], task["max_research"]) == ("bounded-v3", 3, 2)
-PY
-```
-
-After packaging is reconciled, the following commands run the existing reference and installation gates. They create containers and build images. The reference script removes its own disposable volumes. Reproduction calls the native acceptance script and saves `reproduction.json`.
+Run from a clean, pinned receiver checkout with the locked environment installed. The local provider repository must contain the reviewed phase commit and upstream base. The comparison uses a disposable checkout. All preflights must pass.
 
 ```bash
 set -eu
+export PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1
+export PATH="$PWD/.venv/bin:$PATH"
+export PYTHONPATH=src:packages/persistent-atp-client/src
+export PERSISTENT_ATP_PYTHON="$PWD/.venv/bin/python"
+python -m omegaclaw.deployment_manifest \
+  --manifest deploy/runtime-manifest.json --root . check --require-build-inputs
+python -m omegaclaw.deployment_manifest \
+  --manifest deploy/runtime-manifest.json --root . check-provider --repository ../Mathematics-ai-atp
+python scripts/check-acceptance-policies.py fixtures/proof_probe/truth.json \
+  docs/deployment-qualification/bounded-v3.json
+```
+
+### Storage control
+
+For Q3.3 provision the original exports and a disposable PostgreSQL database with `test` in its name. The test uses the HTTP adapter, reference receiver, a test grant and the PostgreSQL artifact store. Without the export directory CI uses generated bytes. Without a test database the tests skip. Neither provides evidence for a deployed historical download.
+
+```bash
+: "${ARTIFACT_TEST_DB_URL:?use a dedicated test database}"
+export PERSISTENT_ATP_QUALIFICATION_EXPORTS="$PWD/.runs/putnam10-1109714-20261208T0523Z"
+python -m pytest -q -s src/artifacts/tests/test_postgres_download.py
+```
+
+### Installation and live cases
+
+Use a new lowercase run ID, isolated database password and reserved image tags on each host. The reference script removes its own disposable volumes. The reproduction command builds the stack, measures the images, runs native and controlled reuse checks and saves `reproduction.json`.
+
+```bash
 : "${RUN_ID:?set a new case-safe run ID}"
 : "${PERSISTENT_ATP_DB_PASSWORD:?use an isolated password}"
+export PERSISTENT_ATP_DB_PASSWORD
 root="$PWD/.runs/deployment-qualification/$RUN_ID"
 mkdir -p "$PWD/.runs/deployment-qualification"
 mkdir "$root"
-export PERSISTENT_ATP_PYTHON="$PWD/.venv/bin/python"
 bash scripts/test-container-reference.sh "$root/reference"
-.venv/bin/python -m omegaclaw.release_qualification reproduce --output "$root/host"
+python -m omegaclaw.release_qualification reproduce --output "$root/host"
 ```
 
-The [live release driver](../scripts/release-live-acceptance.sh) requires an authorized `DEEPSEEK_API_KEY` and a unique `PERSISTENT_ATP_RELEASE_RUN_ID`. After approving the live budget, run `bash scripts/release-live-acceptance.sh "$root/live"` for the existing refinement case, lost replay delivery and receiver/provider interruption. Schedule Omega interruption separately.
-
-For the **additional** v3 case use a fresh project and a previously selected specification mounted at `/evidence/spec.json`. This example assumes the entry checks pass, the input path is in `V3_SPEC` and live credentials are exported. Both live drivers can incur model charges.
+The [live release driver](../scripts/release-live-acceptance.sh) can incur model charges. Predeclare a theorem by the filename stem of a tracked specification in `fixtures/proof_probe/`. Use the same value for workflow input `v3_case`. Choose the theorem and budget before execution. No case is guaranteed to reach two rounds. The driver runs real cancellation, the additional v3 case, lost replay delivery and separate Omega, receiver and provider interruptions. It stops each project before starting the next.
 
 ```bash
-: "${V3_SPEC:?select a predeclared live theorem specification}"
-: "${DEEPSEEK_API_KEY:?configure the approved live credential}"
+: "${DEEPSEEK_API_KEY:?configure the authorized live credential}"
+: "${PERSISTENT_ATP_V3_CASE:?select a theorem filename stem}"
+export DEEPSEEK_API_KEY PERSISTENT_ATP_V3_CASE
+export PERSISTENT_ATP_RELEASE_RUN_ID="$RUN_ID"
+bash scripts/release-live-acceptance.sh "$root/live"
+```
+
+Repeat the offline check with `python -m omegaclaw.two_round_qualification "$root/live/two-round"` from the same checkout. It writes `two-round.json`. An early first-round refinement returns a nonzero exit and `not-exercised`. Inconsistent submissions, audits, certificates or receipts fail verification. Check live model provenance against the recorded responses and logs.
+
+### Checkpoint restart
+
+Run Q4.3 separately with a fresh project, the same assets, approved credentials and a theorem expected to produce multiple siblings. The provider must expose a stable persisted split before interruption. Polling can miss short checkpoints. Preserve the missed case and use a new project for a repeat.
+
+```bash
+: "${SPLIT_CASE:?select a splitting theorem filename stem}"
+export COMPOSE_PROJECT_NAME="atp-acceptance-frontier-$RUN_ID"
+export PERSISTENT_ATP_EVIDENCE="$root/frontier"
 export PERSISTENT_ATP_INTAKE_PROVIDER=DeepSeek PERSISTENT_ATP_OMEGA_PROVIDER=DeepSeek
-export COMPOSE_PROJECT_NAME="atp-acceptance-v3-$RUN_ID"
-export PERSISTENT_ATP_EVIDENCE="$root/v3"
 mkdir "$PERSISTENT_ATP_EVIDENCE"
-cp "$V3_SPEC" "$PERSISTENT_ATP_EVIDENCE/spec.json"
-cp docs/deployment-qualification/bounded-v3.json "$PERSISTENT_ATP_EVIDENCE/policy.json"
-bash scripts/test-container-case.sh "$PERSISTENT_ATP_EVIDENCE" \
-  --spec /evidence/spec.json --policy /evidence/policy.json \
-  --expect verified-refinement --timeout 600
-```
-
-After a successful client exit, check the original operations and export against the selected input. This extra check distinguishes a verified two-round result from early success. It cannot establish live model execution. Verify that separately against provider logs and the recorded responses.
-
-```bash
-.venv/bin/python - "$PERSISTENT_ATP_EVIDENCE" <<'PY'
-import json
-import sys
+python - "$PERSISTENT_ATP_EVIDENCE" "$SPLIT_CASE" <<'PY'
+import json, re, sys
 from pathlib import Path
-from omegaclaw.deployed_refinement import assess_refinement_export
-
-root = Path(sys.argv[1])
-def read(name):
-    return json.loads((root / name).read_bytes())
-
-report = read("report.json")
-frame = read("input.json")["persistent_atp_task"]
-policy, spec = read("policy.json"), read("spec.json")
-if report["passed"] is not True:
-    raise SystemExit("Client acceptance failed")
-if (frame["refinement_policy"] != "bounded-v3" or policy["version"] != 3
-        or frame["refinement_budget"] != policy or frame["spec"] != spec
-        or (frame["max_cycles"], frame["max_research"]) != (3, 2)):
-    raise SystemExit("Task and selected v3 inputs differ")
-final = report["final"]
-result = assess_refinement_export(
-    (root / "proof-export.json").read_bytes(), final, policy,
-    literal_target=spec["theorem"], operations=read("operations.json"))
-if (final["cycles_used"], final["research_used"]) != (3, 2):
-    raise SystemExit("Two-round path not exercised")
-if len(result["research_receipts"]) != 2 or len(result["candidates"]) != 2:
-    raise SystemExit("Expected two generations and two verified candidates")
-claims = [*result["candidates"], result["parent"]]
-if len({row["certificate_id"] for row in claims}) != 3:
-    raise SystemExit("Expected three distinct certificates")
-print("Two-round evidence checked")
+out, case = Path(sys.argv[1]), sys.argv[2]
+if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', case) or not Path(f'fixtures/proof_probe/{case}.json').is_file():
+    raise SystemExit('Select an existing fixture')
+services = {
+    'provider': {'environment': {'MATHS_AI_FROZEN_RECOVERY': '1'}},
+    'acceptance': {'command': ['--trusted-http-host', 'receiver', '--spec',
+                    f'/cases/{case}.json', '--timeout', '900', '--expect', 'operational']},
+}
+(out / 'case.override.json').write_text(json.dumps({'services': services}))
 PY
+(
+  trap 'docker compose -f compose.full.yaml -f "$PERSISTENT_ATP_EVIDENCE/case.override.json" --profile live-acceptance down' EXIT
+  bash scripts/test-container-restart.sh frontier "$PERSISTENT_ATP_EVIDENCE"
+)
 ```
 
-The case driver leaves services running. On both success and failure, collect evidence and stop only this project with the same Compose files. Preserve its volumes for inspection.
+Retain `provider-before-restart.json`, `provider-stopped.json`, `provider-after-restart.json`, `restart-signal.json`, both Omega snapshots and `restart-check.json`. The [process control](implementation-assessment-2026-12-13/provider_restart_control.py) accepts a new `PERSISTENT_ATP_RESTART_EVIDENCE` directory for a deterministic comparison using controlled predictions. Full deployment still requires the trained provider.
 
-```bash
-docker compose -p "$COMPOSE_PROJECT_NAME" -f compose.full.yaml \
-  -f "$PERSISTENT_ATP_EVIDENCE/case.override.json" --profile live-acceptance down
-```
-
-These drivers provide partial coverage. Q2 fault injection and withdrawal, Q3 production range instrumentation and Q4 checkpoint-triggered interruption require dedicated controls. Do not infer their success from the shell exit status.
+Collect the remaining controls separately, including adversarial withdrawal, preflight equivalence, production range reads, recovery refusals and model provenance.
 
 ## 6. Evidence and decision rule
 
