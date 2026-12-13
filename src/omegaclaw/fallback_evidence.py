@@ -132,6 +132,11 @@ def validate_v2_report(service,report):
                     or stop_reason != report['reason'] or ordinal != len(chain) or decision is not decisions[-1]):
                 raise ValueError('candidate stop differs from terminal task outcome')
             if phase=='formalize':
+                if "candidate_screen" in e:
+                    from .candidate_screen import screen
+                    expected = screen(service.view, by_name["initial"]["outcome"], e["outcome"], policy)
+                    if not expected or expected != e["candidate_screen"]:
+                        raise ValueError("candidate screen differs from the committed declarations")
                 if e['request']['arguments'].get('hypothesis')!=identity:raise ValueError('formalization belongs to another candidate')
                 if e['outcome'].get('formalization_ready') is not True and 'intake_report' not in e and not stop_reason:
                     raise ValueError('candidate refusal has no committed review or clarification')

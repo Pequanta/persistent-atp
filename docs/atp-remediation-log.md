@@ -33,3 +33,70 @@ The receiver starts at `2e6d5b2` on `fix/atp-evidence-and-research`. The provide
 - **T1** · Intake tests now distinguish malformed responses from complete nonexact judgments. Research tests assert the stable stale-authority code and continue through lease and data checks.
 
 The [original gate probe](implementation-assessment-2026-12-13/gate_checks.py) reproduced the unchanged P02 head and rejected all 17 negative cases. Gate, alignment and cycle subset results were 489 passed and 15 skipped. The restart, evidence and fallback subset passed 85 with 5 skips. Native MORK passed 117. Client and reuse subset passed 72. The subsets overlap. An initial full run exposed a JSON-order problem after restart and incompatibility with historical and host fixtures. Those findings led to the separate checks above.
+
+### Feature branches
+
+| Checkout | Fix branch and commit | Feature branch including those fixes |
+|---|---|---|
+| persistent-atp | `fix/atp-evidence-and-research` · `bfcfedb` | `feat/atp-progress-and-research` · contains this log and the receiver changes below |
+| Mathematics-ai-atp | `fix/atp-settlement-and-traces` · `0180593` | `feat/atp-local-search-controls` · `488e91a` and `979bec6` |
+
+These are local branches. Each feature branch descends from the corresponding fix branch. Use both feature branches to reproduce the combined changes. The baseline assessment remains a record of the original commits. The results below supersede its defect demonstrations for these branches.
+
+#### E1 and F1 · Retained search evidence and checkpoints
+
+- [Admission](../src/mathproof/formal_v2_admission.py) and [reconciliation](../src/omegaclaw/formal_runtime.py) retrieve the provider's environment and MCTS progress references outside the commit lock. [Nested evidence validation](../src/mathproof/progress_evidence.py) checks hashes, environment, attempt, proof, declaration, input, root and certificate references. The limit is 128 pages and 64 MiB of nested bytes. The run records the addresses so [offline checking](../src/omegaclaw/export.py) can verify the retained records and ordered page assembly. Older exports without this manifest retain their existing coverage.
+- [Observation extraction](../src/mathproof/search_observations.py) exposes bounded MCTS command and diagnostic excerpts with the omitted count. An environment-only summary marks tactic observations unavailable. These data cannot verify a proof. [Page controls](../src/mathproof/tests/test_progress_evidence.py) cover missing, reordered, changed, oversized, wrong-environment and wrong-attempt evidence. The [receiver integration test](../src/omegaclaw/tests/test_formal_v2_receiver.py) reconstructs a real service export over a scripted backend and rejects deletion of the environment artifact. Paged progress was tested with constructed records.
+- The checkpoint follows reported unresolved state occurrences instead of the initial display placeholder. Its artifact records run, attempt, root, result, environment, budget and nested addresses. The flag `frontier_resume=false` is deliberate. A provider that publishes only an open root still gives the receiver only that root as a search state. Restoring an executable native frontier remains open.
+
+#### R1 and M1 · Candidate selection and local proof search
+
+- The [v2 fallback](../src/omegaclaw/candidate_fallback.py) runs a [bounded screen](../src/omegaclaw/candidate_screen.py) after formalization and before candidate search. It can skip a literal repeat under equal allowances, matching environment pins and no reuse artifact. It can also find a counterexample by enumerating 16 binary operations on two elements for a restricted class of identities. Unsupported syntax proceeds to ordinary search. Only scheduling changes. The screen has no authority to prove, refute or merge states. [Offline reconstruction](../src/omegaclaw/fallback_evidence.py) recomputes a recorded decision and witness from the declarations.
+- The two [workflow controls](../src/omegaclaw/tests/test_bounded_fallback_workflow.py) started zero candidate searches, charged the original one parent step and rejected a changed decision digest in a separately reconstructed export. Intake and review still cost work.
+- [Historical replay](implementation-assessment-2026-12-13/research_checks.py) checked all 10 searched candidates (3,807 steps). The screen would flag the P01 candidate (384 steps). XOR satisfies the premise and falsifies the conclusion at `(1, 0)`. P08 and P09 have the same recorded goals as their parents after excluding session names, and matching search settings. Their 768 steps are detectable after execution. [Lean controls](implementation-assessment-2026-12-13/ReviewControls.lean) independently check the equalities. The live text check misses both. No savings have been measured on a new batch.
+- Provider `488e91a` adds opt-in `benchmark --local-rewrites` to the tactic student. It instantiates one- or two-argument local equations using terms from the target and offers at most eight proposals. Commit `979bec6` interleaves both lists, removes duplicate commands and shares the configured expansion width. The original trial limit remains in force. Evaluation now counts accepted actions beyond binder introduction. This metric alone does not measure useful progress.
+- The [native P01 control](implementation-assessment-2026-12-13/native_control.py) used the archived target and a base policy offering only `intros`. With a 12-trial limit it solved P01 in five trials including three unsuccessful commands. Fresh Lean verification passed with no axioms. The control did not supply a proof or load a trained model. P01 has been inspected repeatedly and is a development control.
+- The student imports the candidate type under both checked-out and tracked layouts. A tracked-files import check passed. Existing untracked corpora, package data and model files were left untouched. A clean installed wheel with its default CLI inputs still needs qualification.
+
+#### R2 · Delivery and proof use
+
+[Outcome reporting](../src/omegaclaw/evidence_report.py) checks the parent request, declaration and source for a supplied lemma even when the parent search fails. The [extended P02 check](implementation-assessment-2026-12-13/research_checks.py) now reports `reuse_supplied=true`, `demonstrated_reuse=false` and `stopped_stage=native-search`. Verified use still requires the separate use audit. No new reuse backend or multi-lemma capability was enabled.
+
+### Next implementation and release checks
+
+| Priority | Remaining change | Acceptance test |
+|---|---|---|
+| P0 · G1–G3 | Require full review evidence for production imports, separate planned and compiler-observed dependencies, preserve universe binders and dependency versions. Have invalidation propose coordinated downgrades through the gate. | Change a shared lemma, replay from the journal and verify that both dependent branches are blocked while an unrelated proof remains usable. Verify that score changes and similar goals confer no authority. |
+| P1 · S1, S2, E1, E2 | Add a negotiated shared-assignment record on both sides, include replay references and all sibling slots, preserve partial diagnostics through interrupted settlement. Stream bounded downloads from storage. | Replay a genuine shared discharge. Interrupt settlement, reconnect, verify a single charge and recover the full paged export after the provider exits. Exercise concurrent and interrupted downloads. |
+| P1 · R1 | Request elaboration under the pinned environment before candidate dispatch. Compare the full target, local context, premises and policy. Keep a receipt and charge elaboration. Require a proposed parent use and the remaining obligations. | Skip P08/P09 before their first trial. Allow a retry with a changed premise or budget. Compare old and new policies on the same elaborated targets and total cost. |
+| P2 · F1 | Persist native search queue, prefix, alternatives, ordered sibling occurrences and reservations. Re-elaborate in a new session under fenced ownership. Account separately for reconstruction. | Kill the provider mid-branch and restart both services. Resume from the same frontier with no missing siblings or duplicate charges. Reject changed context, environment or page bytes. Compare against a fresh search. |
+| P2 · R2 | Route two rounds from different failed obligations, track the critic and selected strategy, and permit multiple audited lemmas. Extend beyond the current same-proof scope only with durable dependency checks. | Replay a parent with two necessary lemmas. Withdraw each independently and retest through restart. Qualify MCTS reuse separately. |
+| P3 · M1, T1 | Pin images, source patches, corpus, model, search profile and seeds. Exercise the installed CLI and optional MORK, PLN and critic paths on known controls. | Verify model and rule invocation counts, compare direct, research and student variants under equal total budgets on an untouched set. Publish per-problem proofs, retry and replay costs, sample coverage and unresolved obligations. |
+
+### Reproduction on the paired branches
+
+Use the [baseline suite commands](implementation-assessment-2026-12-13/README.md#reproduction) for the original probes and regression suites. The fixed provider should settle the controlled stagnation and accept an immediate retry. These additional controls run from the receiver root. They depend on the retained December exports. The HTTP control uses loopback and the native control needs the local Lean, Mathlib and Pantograph installations.
+
+```bash
+review="$PWD/docs/implementation-assessment-2026-12-13"
+export PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1
+export PERSISTENT_ATP_FORMAL_SOURCE="$(realpath ../Mathematics-ai-atp)"
+export TIKTOKEN_CACHE_DIR="$PWD/tmp/dockerization/installed-release-final/tokenizer"
+PYTHONPATH=src:packages/persistent-atp-client/src .venv/bin/python -B "$review/download_checks.py"
+PYTHONPATH=src:packages/persistent-atp-client/src .venv/bin/python -B "$review/research_checks.py"
+(cd ../Mathematics-ai-atp && PYTHONPATH=. .venv/bin/python -Bu "$review/native_control.py")
+```
+
+### Regression results
+
+Counts are per invocation. Several suites overlap. Skipped tests are unverified. I did not run a paid model benchmark, rebuild the deployment or kill a live provider. The final provider probe stalled during Python executor shutdown inside the sandbox. With local sockets enabled it finished successfully, including immediate retry, stagnation settlement and rejection of unsupported shared discharge.
+
+| Scope | Observed result |
+|---|---|
+| Receiver fixes, full configured suite | 2,445 passed, 131 skipped, 152 subtests passed |
+| Receiver feature, full configured suite | 2,462 passed, 131 skipped, 152 subtests passed. One Starlette deprecation warning |
+| Provider fixes, selected formal, efficiency, student and progress suites | 159 passed, 15 skipped |
+| Provider feature, student tests after expansion width change | 25 passed |
+| Native MORK with local FFI | 117 passed, 57 subtests passed |
+| Receiver feature, evidence subset | 161 passed, 3 skipped |
+| Receiver feature, two screening cases rerun against offline exports | 2 passed |

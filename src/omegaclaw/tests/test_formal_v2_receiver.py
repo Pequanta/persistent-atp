@@ -643,6 +643,7 @@ def test_stagnated_search_is_bound_and_compiled_as_obstruction_research_context(
     """A stagnated result becomes a compiled packet and only a speculative LLM proposal."""
     deployment, backend, *_ = provider
     backend.stagnate = True
+    monkeypatch.setattr(backend, "environment_evidence", lambda: {"fixture": "bound"}, raising=False)
     service, receiver = configured(tmp_path / 'receiver', deployment)
     save = FormalWorkflow._save
     injected_duplicate = False
@@ -693,6 +694,21 @@ def test_stagnated_search_is_bound_and_compiled_as_obstruction_research_context(
         assert obstruction is not None and obstruction.label == 'Obstruction'
         assert obstruction.fields['formal_run_id'] == outcome.result['run_id']
         assert obstruction.fields['formal_state_ids']
+        checkpoint, = service.view.edges_from(outcome.result['run_id'], "HAS_CHECKPOINT")
+        frontier, = service.view.edges_from(checkpoint.dst_id, "CHECKPOINT_FRONTIER")
+        assert [frontier.dst_id] == obstruction.fields["formal_state_ids"]
+        ref = service.view.node(checkpoint.dst_id).fields["checkpoint_artifact"]
+        saved = json.loads(service.artifacts.get(ref))
+        assert saved["root"] == frontier.dst_id and saved["frontier_resume"] is False
+        extra, = saved["nested_evidence"]
+        assert json.loads(service.artifacts.get(extra))["fixture"] == "bound"
+        from omegaclaw.export import check_export
+        raw = service.artifacts.get(service._export("p1", "default")["export_artifact"])
+        assert check_export(raw)["proof_id"] == "p1"
+        broken = json.loads(raw)
+        del broken["artifacts"][extra]
+        with pytest.raises(ValueError):
+            check_export(json.dumps(broken).encode())
         assert obstruction.fields['diagnostic_artifacts']
         assert service.view.edges_to(obstruction_id, 'RESOLVES')[0].src_id == 'p1/c-1'
         assert len(service.view.edges_from(outcome.result['run_id'], 'RAN_UNDER')) == 1

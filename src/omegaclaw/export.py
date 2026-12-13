@@ -17,7 +17,7 @@ ARTIFACT_FIELDS = frozenset({"target_artifact", "literal_target_hash", "theorem_
     "source_artifact_hash", "receipt_artifact", "attestation_artifact_hash",
     "diagnostic_artifact", "revision_spec_artifact", "lemma_reuse_artifact", "parent_refinement_artifact",
     "audit_environment_artifact"})
-ARTIFACT_LIST_FIELDS = frozenset({"diagnostic_artifacts"})
+ARTIFACT_LIST_FIELDS = frozenset({"diagnostic_artifacts", "nested_evidence_artifacts"})
 
 
 def referenced_artifacts(events: list[dict], *, read=None) -> set[str]:
@@ -73,6 +73,17 @@ def check_export(content: bytes) -> dict:
         raise ValueError("export is missing referenced formal evidence") from exc
     if expected != set(bundle["artifacts"]):
         raise ValueError("export artifact manifest differs from committed references")
+    from mathproof.progress_evidence import nested_evidence
+    for run in view.list_nodes(proof_id, "FormalRun"):
+        if "nested_evidence_artifacts" in run.fields:
+            def read(ref):
+                return bytes.fromhex(bundle["artifacts"][ref])
+            try:
+                result = json.loads(read(run.fields["provider_result_artifact"]))
+                if sorted(nested_evidence(result, read)) != run.fields["nested_evidence_artifacts"]:
+                    raise ValueError("nested evidence manifest differs from the bound provider result")
+            except (KeyError, TypeError) as exc:
+                raise ValueError("export missing nested evidence") from exc
     return {"proof_id": proof_id, "revision": len(bundle["events"]),
             "event_hash": previous, "artifact_count": len(bundle["artifacts"]),
             "rebuild_node_count": len(view.nodes)}

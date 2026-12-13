@@ -84,3 +84,20 @@ def test_retained_mcts_exhaustion_preserves_counters_without_inventing_trials():
 
     with pytest.raises(ValueError, match='invalid MCTS search counters'):
         read_native_search(*case(invalid), 'p1/fr-1')
+
+
+def test_mcts_uses_bounded_issued_examples_and_counts_omissions():
+    def change(binding, summary, fields):
+        summary.clear()
+        summary.update(outcome="unsolved", trial_observations={
+            "format": "maths-ai-mcts-trial-observations-v1",
+            "coverage": {"capture": "partial", "issued_total": 12, "included": 2, "omitted": 10},
+            "examples": [{"ordinal": i, "command": "simp", "diagnostic": "x" * 800,
+                          "phase": "search", "outcome": "rejected"} for i in (3, 8)]})
+        binding["snapshot"]["resolved"].update(backend="mcts-actor-critic", profile="puct")
+    view, artifacts = case(change)
+    result = read_native_search(view, artifacts, "p1/fr-1", max_examples=1)
+    assert result["coverage"]["omitted"] == 11
+    assert result["examples"][0]["trial"] == 3
+    assert len(result["examples"][0]["diagnostic"]) == 512
+    assert read_native_search(view, artifacts, "p1/fr-1", max_examples=0)["examples"] == []

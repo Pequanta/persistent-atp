@@ -11,7 +11,7 @@ from .formal_v2 import without_nulls
 FORMAT = 'persistent-atp-native-observations-v1'
 
 
-def _mcts_observations(summary, identity, result, budget):
+def _mcts_observations(summary, identity, result, budget, max_examples):
     """MCTS record_view contains aggregate telemetry and may omit individual metrics."""
     if not isinstance(summary.get('outcome'), str) or 'report' in summary:
         raise ValueError('expected an MCTS search summary')
@@ -31,6 +31,27 @@ def _mcts_observations(summary, identity, result, budget):
                     for value in counters.values()):
                 raise ValueError(f'invalid MCTS {key} counters')
             outcome[key] = counters
+    trials = summary.get("trial_observations")
+    if trials is not None:
+        if not isinstance(trials, dict) or trials.get("format") != "maths-ai-mcts-trial-observations-v1":
+            raise ValueError("invalid MCTS trial observations")
+        coverage, rows = trials["coverage"], trials["examples"]
+        total = coverage["issued_total"]
+        if total is not None:
+            if (type(total) is not int or not isinstance(rows, list) or total < len(rows)
+                    or coverage.get("included") != len(rows) or coverage.get("omitted") != total - len(rows)
+                    or any(type(r.get("ordinal")) is not int or not 1 <= r["ordinal"] <= total for r in rows)
+                    or len({r["ordinal"] for r in rows}) != len(rows)):
+                raise ValueError("inconsistent MCTS trial coverage")
+            examples = [{"trial": r["ordinal"], "phase": r["phase"], "occurrence": r.get("source_ref"),
+                         "command": r["command"][:512], "outcome": r["outcome"],
+                         "diagnostic": (r.get("diagnostic") or "")[:512],
+                         "produced_goal_count": r.get("produced_goal_count")}
+                        for r in rows[:max_examples]]
+            return {**identity, "backend": "mcts-actor-critic", "outcome": outcome,
+                    "examples": examples, "coverage": {"included": len(examples), "total": total,
+                    "omitted": total - len(examples), "capture": coverage["capture"],
+                    "reason": "bounded provider sample, command and diagnostic excerpts"}}
     return {**identity, 'backend': 'mcts-actor-critic', 'outcome': outcome, 'examples': [],
         'coverage': {'included': 0, 'total': None, 'reason': 'individual-tactic-outcomes-unavailable'}}
 
@@ -85,12 +106,15 @@ def read_native_search(view, artifacts, run_id, *, max_examples=6):
         'environment_hash': request['environment_hash'], 'profile': profile}
     if not isinstance(summary, dict) or not isinstance(summary.get('report', {}), dict):
         raise ValueError('expected an object for the native search summary and report')
+    if set(summary) == {"environment_evidence_hash"}:
+        return {**identity, "available": False, "examples": [],
+                "coverage": {"included": 0, "total": None, "reason": "environment-only"}}
     report = summary.get('report', {})
     for owner in (summary, report):
         for field, value in [('run_id',run_id), ('attempt',snapshot['attempts']), ('attempts',snapshot['attempts'])]:
             if field in owner and owner[field] != value: raise ValueError('native summary redundant identity differs')
     if backend == 'mcts-actor-critic':
-        return _mcts_observations(summary, identity, result, snapshot['budget'])
+        return _mcts_observations(summary, identity, result, snapshot['budget'], max_examples)
     if report.get('action_profile', profile) != profile: raise ValueError('native summary executed profile differs')
     trials, nodes = report.get('trials'), report.get('nodes')
     if not isinstance(trials, list) or not isinstance(nodes, list):
