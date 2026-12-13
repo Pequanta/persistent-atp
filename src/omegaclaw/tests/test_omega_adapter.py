@@ -303,6 +303,11 @@ def test_changed_duplicate_event_is_rejected_without_losing_operation(host):
     report = adapter.observe(identity)[0]
     assert report["error_code"] == "RECEIVER_PROTOCOL_ERROR"
     assert report["request_id"] == identity and report["operation_ref"]
+    saved = adapter.state.intent(identity)
+    assert saved["observation_suspended"] is True
+    assert saved["last_error"] == report
+    assert report["exception_type"] == "ReceiverProtocolError"
+    assert report["cursor"] == saved["cursor"]
 
 
 def test_ui_controls_forward_only_advertised_sdk_controls(tmp_path):
@@ -386,3 +391,24 @@ def test_bridge_returns_before_receiver_finishes_and_preserves_outbox_until_ack(
     finally:
         bridge.disable()
         bridge._pool.shutdown(wait=True)
+
+
+def test_status_between_checkpoints_shares_the_polling_lock(host, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    _, _, service = host
+    started, accessed = threading.Event(), threading.Event()
+    original = service.store.head
+    def head(proof):
+        accessed.set()
+        return original(proof)
+    def read():
+        started.set()
+        return service._status('empty')
+    monkeypatch.setattr(service.store, 'head', head)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with service.lock:
+            result = pool.submit(read)
+            assert started.wait(2)
+            assert not accessed.wait(.1)
+        assert result.result(timeout=2)['revision'] == 0
+        assert accessed.is_set()

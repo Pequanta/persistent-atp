@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Start and interrupt one isolated full-acceptance project; preserve evidence.
 set -euo pipefail
-target=${1:?usage: test-container-restart.sh omega|receiver|provider EVIDENCE_DIRECTORY [COMPOSE_OPTIONS...]}
+target=${1:?usage: test-container-restart.sh omega|receiver|provider|frontier EVIDENCE_DIRECTORY [COMPOSE_OPTIONS...]}
 evidence=${2:?provide a new acceptance evidence directory}
 shift 2
 : "${COMPOSE_PROJECT_NAME:?set a dedicated atp-acceptance-* Compose project}"
 case "$COMPOSE_PROJECT_NAME" in atp-acceptance-*) ;; *) exit 2 ;; esac
-case "$target" in omega|receiver|provider) ;; *) exit 2 ;; esac
+service=$target
+observe=(observe)
+case "$target" in
+  frontier) service=provider; observe+=(--frontiers) ;;
+  omega|receiver|provider) ;;
+  *) exit 2 ;;
+esac
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mkdir -p "$evidence"
 evidence=$(cd "$evidence" && pwd)
@@ -30,15 +36,23 @@ while (( SECONDS < deadline )); do
     wait "$startup_pid"
     startup_pid=''
   fi
-  if "${compose[@]}" exec -T provider python /opt/atp/provider-runtime.py observe > "$evidence/provider-current.json" 2>/dev/null && \
+  if "${compose[@]}" exec -T provider python /opt/atp/provider-runtime.py "${observe[@]}" > "$evidence/provider-current.json" 2>/dev/null && \
     docker run --rm --entrypoint python -v "$evidence:/evidence:ro" persistent-atp/acceptance:local -c \
-    'import json; d=json.load(open("/evidence/provider-current.json")); raise SystemExit(not any(a["started_at"] is not None and a["ended_at"] is None for a in d["attempts"]))'; then
+    'import json, sys
+from omegaclaw.frontier_qualification import interrupted_split
+d=json.load(open("/evidence/provider-current.json"))
+if sys.argv[1]=="frontier": raise SystemExit(interrupted_split(d) is None)
+raise SystemExit(not any(a["started_at"] is not None and a["ended_at"] is None for a in d["attempts"]))' "$target"; then
     cp "$evidence/provider-current.json" "$evidence/provider-before-restart.json"
     "${compose[@]}" exec -T omega cat /PeTTa/repos/Omega/memory/persistent_atp/workflow.json > "$evidence/omega-before-restart.json"
     signal_at=$(date +%s.%N)
     printf '{"target":"%s","at":%s}\n' "$target" "$signal_at" > "$evidence/restart-signal.json"
-    "${compose[@]}" kill -s SIGKILL "$target"
-    "${compose[@]}" up -d --no-deps "$target"
+    "${compose[@]}" kill -s SIGKILL "$service"
+    if [[ "$target" == frontier ]]; then
+      # Read the stopped volume before recovery can replace the checkpoint.
+      "${compose[@]}" run --rm --no-deps -T provider "${observe[@]}" > "$evidence/provider-stopped.json"
+    fi
+    "${compose[@]}" up -d --no-deps "$service"
     break
   fi
   if [[ -e "$evidence/report.json" ]]; then
@@ -53,7 +67,7 @@ if [[ -n "$startup_pid" ]]; then wait "$startup_pid"; startup_pid=''; fi
 # original client's actual exit state as well as its authoritative report.
 "${compose[@]}" wait acceptance || true
 "${compose[@]}" ps -a --format json acceptance > "$evidence/client-container.json"
-"${compose[@]}" exec -T provider python /opt/atp/provider-runtime.py observe > "$evidence/provider-after-restart.json"
+"${compose[@]}" exec -T provider python /opt/atp/provider-runtime.py "${observe[@]}" > "$evidence/provider-after-restart.json"
 "${compose[@]}" exec -T omega cat /PeTTa/repos/Omega/memory/persistent_atp/workflow.json > "$evidence/omega-after-restart.json"
 "${compose[@]}" logs --no-color > "$evidence/compose.log"
 docker run --rm --entrypoint python -v "$evidence:/evidence:ro" persistent-atp/acceptance:local -c '
@@ -69,6 +83,11 @@ if isinstance(container,list):
 assert container["State"]=="exited" and container["ExitCode"]==0,container
 assert read("report.json")["passed"] is True
 result=assess(read("provider-before-restart.json"),read("provider-after-restart.json"),signal_at=read("restart-signal.json")["at"])
+if read("restart-signal.json")["target"]=="frontier":
+ from omegaclaw.frontier_qualification import assess_frontier
+ continued=assess_frontier(read("provider-stopped.json"),read("provider-after-restart.json"),signal_at=read("restart-signal.json")["at"])
+ if continued["original_run_ids"]!=result["original_run_ids"]: raise ValueError("restart trigger changed runs")
+ result=continued
 old=read("omega-before-restart.json");new=read("omega-after-restart.json")
 assert old["tasks"] and set(old["tasks"])==set(new["tasks"])
 for key,task in old["tasks"].items():
