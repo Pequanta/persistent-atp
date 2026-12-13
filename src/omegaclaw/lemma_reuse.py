@@ -1,4 +1,4 @@
-"""One explicit, independently verified dependency in a source-backed proof.
+"""Explicit, independently verified dependencies in a source-backed proof.
 
 The frozen provider already checks source prefixes in both search and replay.
 Only its complete native replay source is reusable here; graph status alone,
@@ -173,7 +173,42 @@ def _verified_lemma(service, proof, claim_id, *, certificate_id, replay_id, chec
                     for n in (claim, certificate, declaration, alignment, replay, environment)]}
 
 
+def members(binding):
+    return binding["lemmas"] if "lemmas" in binding else [binding]
+
+
+def lemma_names(binding):
+    return [item["lean_name"] for item in members(binding)] if "lemmas" in binding else binding["lean_name"]
+
+
+def bundle(lemmas):
+    """Combine exactly two standalone declarations under one import prelude."""
+    if (len(lemmas) != 2 or any('lemmas' in item for item in lemmas)
+            or any(len({item[key] for item in lemmas}) != 2
+                   for key in ('claim_id','lean_name','declaration_id','certificate_id'))):
+        raise ValueError('two distinct verified lemma declarations required')
+    first, second = sorted(lemmas, key=lambda item:item['claim_id'])
+    shared = ('proof_id', 'environment_hash', 'imports', 'audit_environment')
+    if any(first.get(key) != second.get(key) for key in shared):
+        raise ValueError('verified lemma environments differ')
+    prelude, _ = first['source'].split('\n\n', 1)
+    if not second['source'].startswith(prelude + '\n\n'):
+        raise ValueError('verified lemma imports differ')
+    return {'format':'persistent-atp-verified-lemma-set-v1', 'lemmas':[first,second],
+        **{key:first[key] for key in shared if key in first},
+        'source':first['source'] + '\n' + second['source'].split('\n\n',1)[1]}
+
+
+def _validate_set(service, binding, validate):
+    if bundle(members(binding)) != binding:
+        raise ValueError('verified lemma set differs from its individual bindings')
+    for item in members(binding):
+        validate(service, item)
+
+
 def validate_binding(service, binding):
+    if 'lemmas' in binding:
+        return _validate_set(service, binding, validate_binding)
     current = verified_lemma(service, binding['proof_id'], binding['claim_id'],
         certificate_id=binding['certificate_id'], replay_id=binding['replay_id'])
     if current != binding:
@@ -188,6 +223,8 @@ def validate_export_binding(service, binding):
     and no current receiver configuration or native installation is consulted.
     Live callers must continue to use validate_binding instead.
     """
+    if 'lemmas' in binding:
+        return _validate_set(service, binding, validate_export_binding)
     current = _verified_lemma(service, binding['proof_id'], binding['claim_id'],
         certificate_id=binding['certificate_id'], replay_id=binding['replay_id'], check_runtime=False)
     if current != binding:
@@ -198,13 +235,16 @@ def prefix_source(binding, *, mode):
     """Use the complete checked proof; optional simp registration is heuristic."""
     if mode not in {'source-prefix', 'simp-prefix'}:
         raise ValueError('unsupported verified lemma reuse mode')
-    suffix = f"\nattribute [local simp 2000] {binding['lean_name']}\n" if mode == 'simp-prefix' else '\n'
+    names = ' '.join(item['lean_name'] for item in members(binding))
+    suffix = f"\nattribute [local simp 2000] {names}\n" if mode == 'simp-prefix' else '\n'
     return binding['source'].rstrip() + suffix
 
 
 def audit_parent_usage(source, parent_name, lemma_name, *, lean, timeout, environment=None, deadline=None):
     """Fresh Lean checks the actual retained proof value for the lemma constant."""
-    if any(not isinstance(name, str) or not _NAME.fullmatch(name) for name in (parent_name, lemma_name)):
+    names = lemma_name if isinstance(lemma_name, list) else [lemma_name]
+    if (not 1 <= len(names) <= 2 or any(not isinstance(name, str) or not _NAME.fullmatch(name)
+            for name in [parent_name, *names]) or len(set([parent_name, *names])) != len(names)+1):
         raise ValueError('parent usage audit requires simple Lean declaration names')
     binary = Path(lean)
     if not binary.is_absolute() or not binary.is_file():
@@ -212,9 +252,9 @@ def audit_parent_usage(source, parent_name, lemma_name, *, lean, timeout, enviro
     check = ('\nopen Lean in\nrun_elab do\n'
         f'  let info ← getConstInfo `{parent_name}\n'
         '  let .thmInfo theoremInfo := info | throwError "PARENT_PROOF_MISSING"\n'
-        f'  unless theoremInfo.value.getUsedConstants.contains `{lemma_name} do\n'
-        '    throwError "VERIFIED_LEMMA_NOT_USED"\n'
-        '  logInfo "PERSISTENT_ATP_LEMMA_USED"\n')
+        + ''.join(f'  unless theoremInfo.value.getUsedConstants.contains `{name} do\n'
+            '    throwError "VERIFIED_LEMMA_NOT_USED"\n' for name in names)
+        + '  logInfo "PERSISTENT_ATP_LEMMA_USED"\n')
     with tempfile.TemporaryDirectory(prefix='patp-lemma-use-') as directory:
         path = Path(directory) / 'Parent.lean'
         path.write_text('import Lean\n' + source + check)

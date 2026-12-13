@@ -97,7 +97,7 @@ def budget_evidence(policy, steps):
     names=set();children=set();usage={'search':0,'replay':0}
     for row in steps:
         name=row['step']
-        phase_name=name.split(':')[0] if policy.get('version')==2 else name
+        phase_name=name.split(':')[0] if policy.get('version') in (2,3) else name
         if phase_name not in PHASES or name in names or row['child'] in children:
             raise ValueError('duplicate or unsupported bounded child')
         names.add(name);children.add(row['child']);phase=PHASES[phase_name][1]
@@ -111,12 +111,14 @@ def budget_evidence(policy, steps):
             if type(used) is not int or not 0<=used<=row[kind+'_cap']:
                 raise ValueError('invalid bounded resource accounting')
             usage[kind]+=used
+    from .research_rounds import counts
+    attempts = counts(steps)
     if (usage['search']>policy['total_search_steps'] or usage['replay']>policy['total_replay_steps']
-            or len(names & {'initial','refine'})>policy['max_parent_attempts']
-            or int('research' in names)>policy['max_research']):
+            or attempts['cycles_used']>policy['max_parent_attempts']
+            or attempts['research_used']>policy['max_research']):
         raise ValueError('cumulative refinement allowance exceeded')
-    return {'usage':usage,'parent_attempts':len(names & {'initial','refine'}),
-        'research_attempts':int('research' in names),'all_children_settled':all(r['status']=='settled' for r in steps)}
+    return {'usage':usage,'parent_attempts':attempts['cycles_used'],
+        'research_attempts':attempts['research_used'],'all_children_settled':all(r['status']=='settled' for r in steps)}
 
 
 def assess_refinement(service, proof, operation, policy, *, live_generation=False):

@@ -798,6 +798,54 @@
               "maximum": 2
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "initial",
+            "candidate",
+            "parent",
+            "replay",
+            "total_search_steps",
+            "total_replay_steps",
+            "max_parent_attempts",
+            "max_research",
+            "version"
+          ],
+          "properties": {
+            "initial": {
+              "$ref": "#/$defs/budget"
+            },
+            "candidate": {
+              "$ref": "#/$defs/budget"
+            },
+            "parent": {
+              "$ref": "#/$defs/budget"
+            },
+            "replay": {
+              "$ref": "#/$defs/budget"
+            },
+            "total_search_steps": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3000000
+            },
+            "total_replay_steps": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3000000
+            },
+            "max_parent_attempts": {
+              "const": 3
+            },
+            "max_research": {
+              "const": 2
+            },
+            "version": {
+              "const": 3
+            }
+          }
         }
       ]
     },

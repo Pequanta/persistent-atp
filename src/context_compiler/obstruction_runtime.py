@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from commit_gate.state import ReadView
 from shared.vocab import RunDisposition, WorkerClass
@@ -208,9 +208,18 @@ def compile_obstruction_for_lease(
 
     from mathproof.search_observations import read_native_search
     observations = read_native_search(snapshot.view, artifacts, resolved.formal_run_id) if config.native_search_observations else None
+    # Traversal through the theorem can reach earlier failures and other runs.
+    # The lease chooses one obligation. Never let retrieval order choose it.
+    from .obstruction import DIAGNOSTIC_TYPE
+    selected = {resolved.obstruction_id, resolved.formal_run_id,
+                *resolved.failed_state_ids, *resolved.attempt_ids}
+    sources = tuple(source for source in collection.bundle.sources
+                    if source.source_id in selected or source.source_type == DIAGNOSTIC_TYPE)
+    if resolved.obstruction_id not in {source.source_id for source in sources}:
+        raise ContextValidationError("retrieval omitted the leased obstruction")
     compilation = compile_obstruction(
         request,
-        collection.bundle,
+        replace(collection.bundle, sources=sources),
         collection,
         ObstructionTask(collection.kernel, str(snapshot.revision)),
         max_failed_states=config.max_failed_states,

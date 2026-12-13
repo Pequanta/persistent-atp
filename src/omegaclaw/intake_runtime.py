@@ -268,8 +268,8 @@ class IntakeWorkflow:
             raise ValueError('intake requires a single-line proposition with no commands or custom universe declarations')
         prelude = '\n'.join('import ' + x for x in self.config.imports)
         if lemma is not None:
-            from .lemma_reuse import prefix_source
-            if result.lean_name == lemma['lean_name']:
+            from .lemma_reuse import prefix_source, members
+            if any(result.lean_name == item['lean_name'] for item in members(lemma)):
                 raise ValueError('parent declaration must not shadow its verified lemma')
             prelude = prefix_source(lemma, mode=self.config.lemma_reuse)
         return (prelude
@@ -435,10 +435,15 @@ class IntakeWorkflow:
                             dependencies.append({'id': node.node_id, 'label': node.label, 'fields': dict(node.fields)})
                 lemma = None
                 if self.config.lemma_reuse != 'disabled' and dependencies:
-                    from .lemma_reuse import verified_lemma
-                    if len(dependencies) != 1:
-                        raise ValueError('controlled reuse supports exactly one verified dependency')
-                    lemma = verified_lemma(service, proof, dependencies[0]['id'])
+                    from .lemma_reuse import verified_lemma, validate_binding, members
+                    if len(dependencies) == 1:
+                        lemma = verified_lemma(service, proof, dependencies[0]['id'])
+                    else:
+                        lemma = service.jobs.refinement_state(operation).get('lemma') if refinement else None
+                        if (not lemma or len(dependencies) != 2 or
+                                {item['id'] for item in dependencies} != {item['claim_id'] for item in members(lemma)}):
+                            raise ValueError('controlled reuse supports exactly one verified dependency')
+                        validate_binding(service, lemma)
                     if lemma['environment_hash'] != deployment['environment_hash']:
                         raise ValueError('reused lemma and parent must share the pinned environment')
                 lease = self._lease(proof, target_claim_id, 'formalizer')
@@ -484,11 +489,12 @@ class IntakeWorkflow:
                     self._validate_inputs(state)
                     if service.view.node(state['declaration_id']) is None:
                         self._resume_lease(operation, state, 'draft_lease')
+            from .lemma_reuse import members
             compilation = compile_formalization(CompileRequest(operation, proof, state['draft_lease']['base_revision'],
                 PacketKind.FORMALIZATION, WorkerClass.FORMALIZER, text_budget=TextBudget(self.config.text_tokens)),
                 claim=state['claim'], dependencies=state['dependencies'], theorem=state['spec'],
-                verified_premises=([{key: state['verified_lemma'][key] for key in
-                    ('claim_id', 'lean_name', 'lean_type', 'certificate_id')}]
+                verified_premises=([{key: item[key] for key in ('claim_id', 'lean_name', 'lean_type', 'certificate_id')}
+                    for item in members(state['verified_lemma'])]
                     if state.get('verified_lemma') else ()))
             if 'candidate' not in state:
                 from .bounded_ledger import BoundedLedger,BoundedBlocked

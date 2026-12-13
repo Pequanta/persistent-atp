@@ -86,6 +86,11 @@ class RefinementPolicy:
             value=getattr(self,name)
             if type(value) is not int or not 1 <= value <= 3_000_000:
                 raise ValueError('cumulative allowances must be within 1..3000000')
+        if isinstance(self, RefinementPolicyV3):
+            if (any(type(n) is not int for n in (self.version, self.max_parent_attempts, self.max_research))
+                    or (self.version, self.max_parent_attempts, self.max_research) != (3, 3, 2)):
+                raise ValueError('version 3 requires three parent attempts and two research rounds')
+            return
         if type(self.max_parent_attempts) is not int or not 1 <= self.max_parent_attempts <= 2:
             raise ValueError('bounded refinement supports one or two parent attempts')
         if type(self.max_research) is not int or self.max_research not in {0,1}:
@@ -106,9 +111,18 @@ class RefinementPolicyV2(RefinementPolicy):
             raise ValueError('version 2 supports at most two candidate ordinals')
 
 
+@dataclass(frozen=True, slots=True)
+class RefinementPolicyV3(RefinementPolicy):
+    """At most two obstruction-driven rounds, each adding one verified lemma."""
+    max_parent_attempts: int = 3
+    max_research: int = 2
+    version: int = 3
+
+
 def refinement_policy_from_dict(raw):
     from dataclasses import fields
-    cls = RefinementPolicyV2 if isinstance(raw, dict) and raw.get('version') == 2 else RefinementPolicy
+    version = raw.get('version') if isinstance(raw, dict) else None
+    cls = RefinementPolicyV3 if version == 3 else RefinementPolicyV2 if version == 2 else RefinementPolicy
     if not isinstance(raw,dict) or set(raw)!={field.name for field in fields(cls)}:
         raise ValueError('invalid refinement policy fields')
     values=dict(raw)

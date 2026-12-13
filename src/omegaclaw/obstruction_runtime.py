@@ -24,7 +24,7 @@ def prepare_obstruction_context(workflow, operation, state):
         from .bounded_ledger import BoundedLedger
         owner = BoundedLedger(service.jobs).child_owner(operation)
         bounded = BoundedLedger(service.jobs).state(owner) if owner else {}
-        if bounded.get('request', {}).get('policy', {}).get('version') == 2:
+        if bounded.get('request', {}).get('policy', {}).get('version') in (2, 3):
             state.setdefault('native_search_observations', True)
         nodes = sorted(edge.dst_id for edge in service.view.edges_from(run, 'RAISED_OBSTRUCTION'))
         if not nodes:

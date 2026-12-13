@@ -248,6 +248,8 @@ def check_artifact_references(proposal, view, artifacts, *, require_managed_revi
                     raise ValueError("verified replay names a different certificate")
                 receipt = _object(load(attestation))
                 _check_v2_replay(receipt, replay, expected_replay)
+                from .dependencies import check_supplied_use
+                check_supplied_use(effective, cert_id, fields, receipt, load)
                 audit = receipt["verification_cost"].get("axiom_audit") or {}
                 if "declaration" in audit:
                     from .dependencies import declaration_metadata

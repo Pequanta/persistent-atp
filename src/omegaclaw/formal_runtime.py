@@ -735,7 +735,7 @@ class FormalWorkflow:
         return self._report(state)
 
     def _audit_lemma_reuse(self, operation, state, certificate_id, *, cancelled=lambda:False):
-        from .lemma_reuse import _artifact, audit_parent_usage, validate_binding
+        from .lemma_reuse import _artifact, audit_parent_usage, validate_binding, lemma_names
         service = self.service
         reuse = state['lemma_reuse']
         with service.lock:
@@ -766,7 +766,7 @@ class FormalWorkflow:
             'environment_hash': certificate.fields['environment_hash'],
             'source_artifact_hash': certificate.fields['source_artifact_hash'],
             'lemma_binding_artifact': reuse['binding_artifact'], 'parent_name': parent_name,
-            'lemma_name': binding['lean_name'], 'lean_binary_hash': reuse['lean_binary_hash'],
+            'lemma_name': lemma_names(binding), 'lean_binary_hash': reuse['lean_binary_hash'],
             'source_hash': 'sha256:' + hashlib.sha256(source.encode()).hexdigest()}
         profile = None
         if reuse.get('audit_environment'):
@@ -779,7 +779,7 @@ class FormalWorkflow:
         with service.lock:
             task = BoundedLedger(service.jobs).child_owner(operation)
             bounded = BoundedLedger(service.jobs).state(task) if task else {}
-        durable = bounded.get('request', {}).get('policy', {}).get('version') == 2
+        durable = bounded.get('request', {}).get('policy', {}).get('version') in (2, 3)
         if 'lemma_use_audit_artifact' not in state and durable:
             from .usage_audit import ParentUseAudit, MAX_MS
             executor = ParentUseAudit(service)
@@ -787,7 +787,7 @@ class FormalWorkflow:
                 'binding': expected, 'budget': {'invocations': 1, 'milliseconds': MAX_MS},
                 'deadline': bounded['request']['deadline']}
             def execute(timeout):
-                result = audit_parent_usage(source, parent_name, binding['lean_name'], lean=reuse['lean'], timeout=timeout, deadline=request['deadline'],
+                result = audit_parent_usage(source, parent_name, lemma_names(binding), lean=reuse['lean'], timeout=timeout, deadline=request['deadline'],
                     **({'environment': profile} if profile else {}))
                 result.update({key: value for key, value in expected.items() if key not in result})
                 return result
@@ -800,7 +800,7 @@ class FormalWorkflow:
             remaining = min(state['replay_wall_clock_ms'] / 1000, state['deadline'] - time.time())
             if remaining <= 0:
                 raise FormalV2Error('parent lemma usage audit deadline elapsed')
-            audit = audit_parent_usage(source, parent_name, binding['lean_name'], lean=reuse['lean'], timeout=remaining,
+            audit = audit_parent_usage(source, parent_name, lemma_names(binding), lean=reuse['lean'], timeout=remaining,
                 **({'environment': profile} if profile else {}))
             audit.update({key: value for key, value in expected.items() if key not in audit})
             state['lemma_use_audit_artifact'] = service.artifacts.put(canonical_json(audit))

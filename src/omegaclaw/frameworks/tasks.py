@@ -62,7 +62,8 @@ class TaskWorkflow:
         cycles, research = request.get("max_cycles", 2), request.get("max_research", 1)
         if type(cycles) is not int or not 0 <= cycles <= self.adapter.max_cycles_per_proof:
             raise ValueError("task cycle allowance exceeds configured policy")
-        if type(research) is not int or not 0 <= research <= 1:
+        rounds = request.get('refinement_policy') == 'bounded-v3'
+        if type(research) is not int or not 0 <= research <= (2 if rounds else 1):
             raise ValueError("task research allowance must be zero or one")
         timeout = request.get("timeout_seconds", 240)
         if type(timeout) not in {int, float} or not math.isfinite(timeout) or not 1 <= timeout <= 3600:
@@ -73,7 +74,7 @@ class TaskWorkflow:
         normalized = {"spec": spec, "workspace": workspace, "max_cycles": cycles,
                       "max_research": research, "timeout_seconds": timeout, "reply_prefix": prefix}
         if request.get('refinement_policy') is not None:
-            if request['refinement_policy'] not in {'bounded-v1','bounded-v2'} or not 1<=cycles<=2:
+            if request['refinement_policy'] not in {'bounded-v1','bounded-v2','bounded-v3'} or not 1<=cycles<=(3 if rounds else 2):
                 raise ValueError('bounded-v1 requires one or two parent attempts')
             raw=request.get('refinement_budget')
             policy=(refinement_policy_from_dict(raw) if raw is not None else
@@ -81,7 +82,7 @@ class TaskWorkflow:
                     144,128,cycles,research))
             if policy.max_parent_attempts!=cycles or policy.max_research!=research:
                 raise ValueError('bounded policy allowances differ from task limits')
-            if (request['refinement_policy']=='bounded-v2') != (getattr(policy,'version',1)==2):
+            if request['refinement_policy'] != f"bounded-v{getattr(policy,'version',1)}":
                 raise ValueError('refinement policy version differs from task marker')
             normalized.update(refinement_policy=request['refinement_policy'],refinement_budget=to_dict(policy))
         elif 'refinement_budget' in request:
@@ -335,7 +336,7 @@ class TaskWorkflow:
             if not task["request"]["max_cycles"]:
                 self._finish_step(task, "status", None, reason="TASK_CYCLE_LIMIT_REACHED")
                 return
-            if task['request'].get('refinement_policy') in {'bounded-v1','bounded-v2'}:
+            if task['request'].get('refinement_policy') in {'bounded-v1','bounded-v2','bounded-v3'}:
                 if not task.get('bounded_input'):
                     status=self.adapter.status(proof)
                     created=self.state.snapshot()['intents'].get(task['steps'].get('create'),{})
@@ -630,7 +631,7 @@ class TaskWorkflow:
                 "budget", 'summary', 'run_id', 'claim_id', 'execution_settled', 'execution_reconciliation',
                 'lemma_use_audit_artifact', 'refinement_artifact', 'previous_declaration_id', 'declaration_id',
                 'bounded_audit_artifact','bounded_usage','cycles_used','research_used','candidate_attempts',
-                'candidate_chain','research_generations','use_audit_account','phase_counts','bounded_snapshot',
+                'candidate_chain','rounds','research_generations','use_audit_account','phase_counts','bounded_snapshot',
                 'selected_hypothesis_id','reason','settlement_evidence','validation_errors') if key in value}
             fields["rendering_incomplete"] = set(value) - set(fields) != set()
             for key, item in list(fields.items()):

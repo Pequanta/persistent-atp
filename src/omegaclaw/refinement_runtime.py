@@ -107,8 +107,25 @@ class ParentRefinementWorkflow:
             raise ValueError('previous parent search environment differs from the verified lemma')
         records.append(environment)
         dependencies = {e.dst_id for e in service.view.edges_from(parent.node_id, 'DEPENDS_ON')}
+        added = lemma
         if dependencies - {lemma_id}:
-            raise ValueError('parent refinement supports exactly one verified dependency')
+            from .bounded_ledger import BoundedLedger
+            from .lemma_reuse import bundle
+            ledger = BoundedLedger(service.jobs)
+            owner = ledger.child_owner(operation)
+            task = ledger.state(owner) if owner else {}
+            rounds = task.get('rounds', [])
+            if (task.get('request', {}).get('policy', {}).get('version') != 3
+                    or ledger.owner(proof) != owner or task.get('round') != 2
+                    or len(rounds) != 1 or dependencies != {rounds[0]['candidate_claim_id']}
+                    or previous != rounds[0]['parent_declaration_id'] or lemma_id in dependencies
+                    or task.get('candidate_claim_id') != lemma_id):
+                raise ValueError('parent refinement supports exactly one verified dependency')
+            original = json.loads(_artifact(service, declaration.fields['lemma_reuse_artifact']))
+            validate_binding(service, original)
+            if original['claim_id'] != rounds[0]['candidate_claim_id']:
+                raise ValueError('previous parent used another dependency')
+            lemma = bundle([original, added])
         if service.store.active_leases(proof):
             raise ValueError('parent refinement conflicts with active proof work')
         for row in service.jobs.conn.execute('SELECT * FROM operations'):
@@ -137,12 +154,12 @@ class ParentRefinementWorkflow:
         fields = {'artifact_hash': ref, 'media_type': 'application/json', 'format': lineage['format']}
         ops = [UpsertNode('Artifact', ref, fields),
             AddEdge('HAS_ARTIFACT', parent.node_id, ref, proof + '/refinement-' + content_hash(operation)[7:])]
-        if not dependencies:
+        if lemma_id not in dependencies:
             ops.append(AddEdge('DEPENDS_ON', parent.node_id, lemma_id,
                 proof + '/refinement-dependency-' + content_hash(operation)[7:],
-                {"kind": "supplied", "certificate_id": lemma["certificate_id"],
-                 "replay_id": lemma["replay_id"], "source_version": lemma["native_replay_source_hash"]}))
-        lease = service.intake._lease(proof, parent.node_id, 'coordinator', conflicts=(previous, lemma_id))
+                {"kind": "supplied", "certificate_id": added["certificate_id"],
+                 "replay_id": added["replay_id"], "source_version": added["native_replay_source_hash"]}))
+        lease = service.intake._lease(proof, parent.node_id, 'coordinator', conflicts=(previous, *sorted(dependencies | {lemma_id})))
         state = {'contract_manifest': MANIFEST_HASH, 'request': request, 'proof_id': proof,
             'claim_id': parent.node_id, 'expected_revision': request['expected_revision'], 'phase': 'prepared',
             'deadline': deadline, 'lemma': lemma, 'lineage_artifact': ref, 'initial_lease': lease,

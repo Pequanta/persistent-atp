@@ -57,9 +57,9 @@ def response_receipt(service, operation, state, raw):
                 or request['arguments'] != {'proof': identity.get('proof_id'), 'obstruction': identity.get('obstruction_id')}):
             raise ContractError('retained research request differs from its admitted operation')
         step = service.jobs.conn.execute('SELECT * FROM bounded_steps WHERE child=?', (operation,)).fetchone()
-        if step is not None and (step['step'] != 'research' or step['body_hash'] != content_hash(request)
+        if step is not None and (step['step'] not in {'research','research:1','research:2'} or step['body_hash'] != content_hash(request)
                 or json.loads(step['request_body']) != request
-                or request['request_id'] != content_hash(['bounded-step', step['task'], 'research'])[7:]):
+                or request['request_id'] != content_hash(['bounded-step', step['task'], step['step']])[7:]):
             raise ContractError('research receipt differs from its reserved child request')
         receipt['admitted_request'] = {'operation_id': operation, 'request_id': job['request_id'], 'body_hex': body.hex()}
     return receipt
@@ -138,7 +138,8 @@ def bounded_evidence(service, operation):
     from .bounded_ledger import BoundedLedger
     ledger = BoundedLedger(service.jobs)
     state = ledger.state(operation)
-    step = ledger.step(operation, 'research')
+    from .candidate_fallback import step_name
+    step = ledger.step(operation, step_name(state, 'research')) if state else None
     if not state or not step or _job(service, operation)['operation'] != 'bounded-refine':
         raise ContractError('bounded settlement has no research child')
     rejection = local_research_outcome(service, step['child'])

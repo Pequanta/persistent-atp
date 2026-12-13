@@ -108,7 +108,7 @@ def classify_export(raw, final, *, operations=(), expected_spec=None, source=Non
                 dependency = demonstrated_reuse['lemma_name']
         if settled:
             classification = 'controlled-reuse' if demonstrated_reuse else 'verified-proof' if reuse else 'direct-proof'
-            if demonstrated_reuse and final.get('research_used') == 1 and final.get('cycles_used') == 2:
+            if demonstrated_reuse and (final.get('research_used'), final.get('cycles_used')) in {(1,2),(2,3)}:
                 try:
                     operation = bounded_operation(final, operations)
                     policy = bounded_audit(service, proof, operation)['policy']
@@ -118,12 +118,13 @@ def classify_export(raw, final, *, operations=(), expected_spec=None, source=Non
                     incomplete.append('Live refinement is unqualified: ' + str(error))
                 else:
                     classification = 'verified-refinement'
+    dependencies = dependency if isinstance(dependency, list) else [dependency] if dependency else []
     compiler = None
     if parent:
         from commit_gate.dependencies import declaration_metadata
         receipt = json.loads(service.artifacts.get(parent["receipt_artifact"]))
         compiler = declaration_metadata(receipt["verification_cost"]["axiom_audit"], parent["lean_name"])
-        if compiler and dependency and dependency not in compiler["proof"]:
+        if compiler and any(name not in compiler["proof"] for name in dependencies):
             raise ValueError("compiler constants contradict the parent use audit")
     if final.get('formal_verified') is True and not verified:
         raise ValueError('reported verification is not supported by the latest parent attempt')
@@ -140,7 +141,7 @@ def classify_export(raw, final, *, operations=(), expected_spec=None, source=Non
         'stopped_stage': target['stopped_stage'], 'target': target, 'searches': search_metadata(service, proof),
         'compiler_declaration': compiler,
         'dependencies': {'scope': 'direct-reuse-declarations' if dependency else 'not-collected',
-            'declarations': [dependency] if dependency else [], 'closure_complete': False},
+            'declarations': dependencies, 'closure_complete': False},
         'universe_metadata': {'source': 'lean-replay' if compiler else 'not-collected-from-lean',
             'levels': compiler["levels"] if compiler else None,
             'model_review_is_technical_metadata': False},

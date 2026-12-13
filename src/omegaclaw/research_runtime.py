@@ -186,7 +186,12 @@ class ResearchWorkflow:
                 or not isinstance(manifest.get("packet_digest"), str)
                 or not packet_text.strip()):
             raise ContractError("compiled obstruction packet does not match committed evidence")
+        extra = {}
+        if saved_identity and 'research_brief' in saved_identity:
+            from .research_rounds import research_brief
+            extra['research_brief'] = research_brief(service.view, claim_id)
         return {
+            **extra,
             "proof_id": proof_id,
             "obstruction_id": obstruction_id,
             "claim_id": claim_id,
@@ -390,6 +395,9 @@ class ResearchWorkflow:
                 "formal_state_ids", "environment_hash", "packet_artifact",
                 "manifest_artifact", "payload_artifact", "packet_digest", "revision",
             )}
+            if owner and bounded_ledger.state(owner)['request']['policy'].get('version') == 3:
+                from .research_rounds import research_brief
+                identity['research_brief'] = research_brief(service.view, identity['claim_id'])
             identity_digest = content_hash(identity)
             if state:
                 if state.get("identity_digest") != identity_digest or state.get("identity") != identity:
@@ -439,7 +447,7 @@ class ResearchWorkflow:
                     from .bounded_ledger import BoundedLedger
                     with service.lock:
                         owner = BoundedLedger(service.jobs).child_owner(operation_id)
-                        if owner and BoundedLedger(service.jobs).state(owner)['request']['policy'].get('version') == 2:
+                        if owner and BoundedLedger(service.jobs).state(owner)['request']['policy'].get('version') in (2, 3):
                             BoundedLedger(service.jobs).claim_generation(owner, operation_id, state['identity_digest'])
                     state['generation_started'] = True
                     from .bounded_ledger import BoundedLedger
@@ -447,7 +455,11 @@ class ResearchWorkflow:
                         state['bounded_generation_started'] = True
                     self._save(operation_id, state)  # BEFORE model I/O.
                     try:
-                        raw = self._llm_factory().generate(_SYSTEM_PROMPT, _USER_PROMPT + context['packet_text'])
+                        instruction = ''
+                        if 'research_brief' in identity:
+                            from .research_rounds import prompt
+                            instruction = prompt(identity['research_brief'])
+                        raw = self._llm_factory().generate(_SYSTEM_PROMPT, instruction + _USER_PROMPT + context['packet_text'])
                     except Exception as exc:
                         raise ContractError('research provider failed; response delivery requires reconciliation') from exc
                     with service.lock:

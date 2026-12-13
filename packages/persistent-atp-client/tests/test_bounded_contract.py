@@ -48,3 +48,20 @@ def test_bounded_contract_cannot_drop_task_pins(patch):
     {'max_research':2},{'max_parent_attempts':3},{'initial':{'max_steps':1,'wall_clock_ms':1000}}])
 def test_invalid_cumulative_policy_is_rejected(patch):
     with pytest.raises((TypeError,ValueError)):replace(policy(),**patch)
+
+
+def test_two_round_policy_is_explicit_in_schema_and_client():
+    from persistent_atp_client import RefinementPolicyV3
+    budget = Budget(5,1000)
+    policy = RefinementPolicyV3(budget,budget,budget,budget,25,25)
+    prepared = replace(request(),action=BoundedRefine('p1',policy))
+    assert request_from_json(canonical_json(prepared)) == prepared
+    schema = json.loads(files('persistent_atp_client').joinpath('schemas/bounded-refinement-request.schema.json').read_text())
+    validator = Draft202012Validator(schema)
+    validator.validate(prepared.to_dict())
+    bad = prepared.to_dict()
+    bad['action']['policy']['max_research'] = 3
+    with pytest.raises(ValidationError):
+        validator.validate(bad)
+    with pytest.raises(ValueError):
+        replace(policy,max_parent_attempts=4)
