@@ -139,7 +139,9 @@ class ParentRefinementWorkflow:
             AddEdge('HAS_ARTIFACT', parent.node_id, ref, proof + '/refinement-' + content_hash(operation)[7:])]
         if not dependencies:
             ops.append(AddEdge('DEPENDS_ON', parent.node_id, lemma_id,
-                proof + '/refinement-dependency-' + content_hash(operation)[7:]))
+                proof + '/refinement-dependency-' + content_hash(operation)[7:],
+                {"kind": "supplied", "certificate_id": lemma["certificate_id"],
+                 "replay_id": lemma["replay_id"], "source_version": lemma["native_replay_source_hash"]}))
         lease = service.intake._lease(proof, parent.node_id, 'coordinator', conflicts=(previous, lemma_id))
         state = {'contract_manifest': MANIFEST_HASH, 'request': request, 'proof_id': proof,
             'claim_id': parent.node_id, 'expected_revision': request['expected_revision'], 'phase': 'prepared',

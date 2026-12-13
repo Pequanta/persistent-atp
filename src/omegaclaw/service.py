@@ -77,7 +77,8 @@ class OperationService:
         self.workspace = workspace
         self.store = JournalStore(str(self.root / "journal.sqlite3"), allow_cross_thread=True)
         self.artifacts = artifacts or ReferenceArtifactStore(self.root / "artifacts")
-        self.gate = CommitGate(self.view, self.store, artifacts=self.artifacts)
+        self.gate = CommitGate(self.view, self.store, artifacts=self.artifacts,
+                               require_managed_reviews=profile == "production")
         self.jobs = JobLedger(self.root / "operations.sqlite3")
         from .bounded_gate import BoundedGate
         self.gate = BoundedGate(self.gate,self)
@@ -821,6 +822,26 @@ class OperationService:
                     "research_move_ids": move_ids, "component_mode": "reference-scripted"}
         finally:
             self.store.release_lease(proof_id, lease_id, fencing_token=token)
+
+    def withdraw_dependency(self, proof_id, claim_id, *, expected_revision):
+        """Coordinator action. Downgrade all verified users in the same fenced event."""
+        from commit_gate.dependencies import withdrawal_ops
+        with self.lock:
+            self.catch_up(proof_id)
+            if self.store.head(proof_id)[0] != expected_revision:
+                raise StalePrecondition("dependency withdrawal revision changed")
+            ops = withdrawal_ops(self.view, proof_id, claim_id)
+            lease = f"{proof_id}/withdraw-{uuid.uuid4().hex}"
+            token = self.store.issue_lease(proof_id, lease, actor=ACTOR, worker_class="coordinator",
+                selected_move_id=lease, base_revision=expected_revision).fencing_token
+            try:
+                result = self.gate.commit(Proposal(proof_id, ACTOR, "coordinator", ops,
+                    base_revision=expected_revision, lease_id=lease, fencing_token=token, selected_move_id=lease))
+                if result.accepted:
+                    self.catch_up(proof_id)
+                return result
+            finally:
+                self.store.release_lease(proof_id, lease, fencing_token=token)
 
     def _audit(self, proof_id: str) -> dict:
         count = self.store.verify_chain(proof_id)

@@ -118,6 +118,13 @@ def classify_export(raw, final, *, operations=(), expected_spec=None, source=Non
                     incomplete.append('Live refinement is unqualified: ' + str(error))
                 else:
                     classification = 'verified-refinement'
+    compiler = None
+    if parent:
+        from commit_gate.dependencies import declaration_metadata
+        receipt = json.loads(service.artifacts.get(parent["receipt_artifact"]))
+        compiler = declaration_metadata(receipt["verification_cost"]["axiom_audit"], parent["lean_name"])
+        if compiler and dependency and dependency not in compiler["proof"]:
+            raise ValueError("compiler constants contradict the parent use audit")
     if final.get('formal_verified') is True and not verified:
         raise ValueError('reported verification is not supported by the latest parent attempt')
     if final.get('formal_verified') is False and verified:
@@ -131,9 +138,11 @@ def classify_export(raw, final, *, operations=(), expected_spec=None, source=Non
         'reuse_supplied': reuse is not None, 'demonstrated_reuse': demonstrated_reuse is not None,
         'reuse_evidence': demonstrated_reuse,
         'stopped_stage': target['stopped_stage'], 'target': target, 'searches': search_metadata(service, proof),
+        'compiler_declaration': compiler,
         'dependencies': {'scope': 'direct-reuse-declarations' if dependency else 'not-collected',
             'declarations': [dependency] if dependency else [], 'closure_complete': False},
-        'universe_metadata': {'source': 'not-collected-from-lean', 'levels': None,
+        'universe_metadata': {'source': 'lean-replay' if compiler else 'not-collected-from-lean',
+            'levels': compiler["levels"] if compiler else None,
             'model_review_is_technical_metadata': False},
         'rendering_incomplete': True, 'missing_details': incomplete,
         'evidence_references': {'operations': 'operations.json', 'export': 'proof-export.json'}}

@@ -423,3 +423,19 @@ def test_managed_rejected_research_reports_settlement_and_allows_a_followup_task
         assert not report(followup)['execution_may_continue']
         assert len(llm.history)==calls==3 and backend.replays==0
     finally:adapter.close();receiver.close()
+
+
+def test_withdraw_used_lemma_is_atomic_and_survives_journal_rebuild(bounded_case):
+    from omegaclaw.deployed_refinement import exported_service
+    service, proof, *_ = bounded_case
+    assert run(bounded_case)["formal_verified"]
+    parent = proof + "/c-1"
+    edge, = service.view.edges_from(parent, "DEPENDS_ON")
+    assert edge.fields["kind"] == "supplied" and edge.fields["source_version"].startswith("sha256:")
+    before = service.store.head(proof)[0]
+    result = service.withdraw_dependency(proof, edge.dst_id, expected_revision=before)
+    assert result.accepted and result.revision == before + 1, result
+    _, rebuilt = exported_service(service.artifacts.get(service._export(proof, "default")["export_artifact"]))
+    assert rebuilt.view.node(parent).fields["status"] == "tainted"
+    assert rebuilt.view.node(edge.dst_id).fields["status"] == "stale"
+    assert not service._status(proof)["formal_verified"]

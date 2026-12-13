@@ -40,7 +40,7 @@ def _check_v2_replay(body, fields, expected):
             raise ValueError("v2 replay lacks native no-sorry evidence")
 
 
-def check_artifact_references(proposal, view, artifacts):
+def check_artifact_references(proposal, view, artifacts, *, require_managed_reviews=False):
     # Use applied semantics, including additions, removals and field writes in
     # this proposal. Looking only at committed edges misses atomic promotions.
     effective = JournalOverlayView(view, proposal.base_revision or 0, proposal.ops)
@@ -110,6 +110,12 @@ def check_artifact_references(proposal, view, artifacts):
                 # nodes that are being detached to repair historical evidence.
                 collect(edge.src_id)
 
+    if require_managed_reviews:
+        for key in visited:
+            claim = effective.node(key)
+            if (claim and claim.label == "Claim" and claim.fields.get("status") == "lean-verified"
+                    and (key not in managed or "theorem_spec_artifact" not in claim.fields)):
+                return [Rejection(Reason.ARTIFACT_UNAVAILABLE, "production verification needs a complete review")]
     requires_store = any(f.get("binding_artifact_hash") for f in certificates.values())
     if artifacts is None:
         if requires_store or managed:
@@ -240,7 +246,15 @@ def check_artifact_references(proposal, view, artifacts):
                     raise ValueError(f"verified v2 replay {replay_id!r} requires a stored attestation")
                 if replay.get("certificate_id") != cert_id:
                     raise ValueError("verified replay names a different certificate")
-                _check_v2_replay(_object(load(attestation)), replay, expected_replay)
+                receipt = _object(load(attestation))
+                _check_v2_replay(receipt, replay, expected_replay)
+                audit = receipt["verification_cost"].get("axiom_audit") or {}
+                if "declaration" in audit:
+                    from .dependencies import declaration_metadata
+                    name = fields.get("source_declaration") or certificate["native_target"]["declaration"]
+                    metadata = declaration_metadata(audit, name)
+                    if metadata["header"] != certificate["native_target"]["header"]:
+                        raise ValueError("compiler declaration header differs from certificate")
         except Exception as exc:
             reject(cert_id, exc)
 
