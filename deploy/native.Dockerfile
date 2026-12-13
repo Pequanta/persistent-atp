@@ -10,7 +10,7 @@ COPY pyproject.toml uv.lock README.md /build/
 COPY packages/persistent-atp-client/pyproject.toml /build/packages/persistent-atp-client/pyproject.toml
 RUN --mount=type=cache,target=/root/.cache/uv uv export --locked --extra dev --no-hashes --no-emit-project --no-emit-package persistent-atp-client --output-file /dependencies.txt > /dev/null && \
     uv venv --python /usr/local/bin/python /build/.venv && uv pip install --python /build/.venv/bin/python -r /dependencies.txt
-COPY src/omegaclaw/__init__.py src/omegaclaw/deployment_manifest.py /build/src/omegaclaw/
+COPY src/omegaclaw/__init__.py src/omegaclaw/deployment_manifest.py src/omegaclaw/provider_inventory.py /build/src/omegaclaw/
 COPY src/omegaclaw/config/deployment-manifest.schema.json /build/src/omegaclaw/config/deployment-manifest.schema.json
 COPY deploy/runtime-manifest.json deploy/build-assets.py /build/deploy/
 COPY deploy/native/Cargo.lock /build/deploy/native/Cargo.lock

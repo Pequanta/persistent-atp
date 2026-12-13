@@ -4,13 +4,53 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 
 import pytest
 
-from omegaclaw.deployment_manifest import load_manifest, prepare_tokenizer, source_identity
+from omegaclaw.deployment_manifest import check_provider, load_manifest, prepare_tokenizer, source_identity
+from omegaclaw.provider_inventory import INVENTORY, inventory, digest
 
 ROOT = Path(__file__).resolve().parents[3]
 MANIFEST = ROOT / "deploy/runtime-manifest.json"
+
+
+def test_reconstruct_committed_provider_and_overlay_without_using_dirty_edits(tmp_path):
+    repo = tmp_path / 'provider'
+    package = repo / 'maths_ai'
+    package.mkdir(parents=True)
+    def git(*args):
+        return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                                        '-c', 'commit.gpgsign=false', *args], cwd=repo)
+
+    git('init', '-q')
+    (repo / 'pyproject.toml').touch()
+    (repo / 'uv.lock').touch()
+    source = package / 'engine.py'
+    source.write_text('base\n')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    provider = {'source': {'revision': git('rev-parse', 'HEAD').decode().strip()}}
+    for name in ('phase_patch', 'construction_patch'):
+        source.write_text(name + '\n')
+        patch = git('diff')
+        (tmp_path / name).write_bytes(patch)
+        provider[name] = {'path': name, 'sha256': hashlib.sha256(patch).hexdigest()}
+        if name == 'phase_patch':
+            git('commit', '-qam', 'phase')
+            provider.update(target_sha256=digest(repo), target_revision=git('rev-parse', 'HEAD').decode().strip())
+    provider['inventory'] = {'sha256': digest(repo)}
+    source.write_text('dirty\n')
+    manifest = {'provider': provider}
+    result = check_provider(tmp_path, manifest, repo)
+    assert result['effective_sha256'] == provider['inventory']['sha256']
+    assert source.read_text() == 'dirty\n'
+    provider['inventory']['sha256'] = '0' * 64
+    with pytest.raises(ValueError, match='after construction_patch'):
+        check_provider(tmp_path, manifest, repo)
+    provider['target_revision'] = provider['source']['revision']
+    with pytest.raises(ValueError, match='provider target differs'):
+        check_provider(tmp_path, manifest, repo)
 
 
 def test_checked_manifest_and_unresolved_images():
@@ -99,16 +139,28 @@ def test_source_scope_includes_release_scripts_workflows_and_native_fixtures(tmp
     assert '!fixtures/formal_v2/**' in ignore
 
 
-@pytest.mark.parametrize('failure', [None, 'stale-image', 'missing-inventory', 'invalid-id'])
+@pytest.mark.parametrize('failure', [None, 'stale-image', 'provider-drift', 'missing-inventory', 'invalid-id'])
 def test_built_images_are_compared_by_immutable_id_and_full_source(tmp_path, failure):
     from omegaclaw.deployment_manifest import IMAGE_TAGS, verify_image_sources
     (tmp_path / 'src').mkdir(); (tmp_path / 'src/a.py').write_text('current')
+    provider = tmp_path / 'provider'
+    (provider / 'maths_ai').mkdir(parents=True)
+    for name in ('maths_ai/module.py', 'uv.lock', 'pyproject.toml'):
+        (provider / name).write_text('current')
+    (tmp_path / INVENTORY).parent.mkdir(parents=True)
+    (tmp_path / INVENTORY).write_bytes(inventory(provider))
     expected = source_identity(tmp_path)
+    if failure == 'provider-drift':
+        (provider / 'uv.lock').write_text('other')
     calls = []
     def execute(command, **kwargs):
         calls.append(command)
         if command[:3] == ['docker', 'image', 'inspect']:
             return json.dumps([{'Id': 'invalid' if failure == 'invalid-id' else 'sha256:'+'a'*64}]).encode()
+        if command[7] == '/usr/local/bin/python':
+            import subprocess, sys
+            assert command[8] == 'sha256:' + 'a'*64 and command[9:12] == ['-I','-S','-c']
+            return subprocess.check_output([sys.executable, *command[9:-1], str(provider)])
         assert command[:9] == ['docker', 'run', '--rm', '--network', 'none', '--read-only', '--entrypoint', 'cat', 'sha256:'+'a'*64]
         if failure == 'missing-inventory': raise ValueError('missing inventory')
         value = deepcopy(expected)
@@ -120,4 +172,16 @@ def test_built_images_are_compared_by_immutable_id_and_full_source(tmp_path, fai
         result = verify_image_sources(tmp_path, execute=execute)
         assert result['passed'] is True
         assert set(result['images']) == set(IMAGE_TAGS)
-        assert len(calls) == 2 * len(IMAGE_TAGS)
+        assert len(calls) == 2 * len(IMAGE_TAGS) + 3
+
+
+def test_paired_inventory_detects_additions_and_preserves_link_identity(tmp_path):
+    package = tmp_path / 'maths_ai'
+    package.mkdir()
+    for name in ('pyproject.toml', 'uv.lock'):
+        (tmp_path / name).write_text('pinned')
+    original = digest(tmp_path)
+    (package / 'new.py').write_text('new module')
+    assert digest(tmp_path) != original
+    (package / 'data').symlink_to('missing')
+    assert 'maths_ai/data' in json.loads(inventory(tmp_path))

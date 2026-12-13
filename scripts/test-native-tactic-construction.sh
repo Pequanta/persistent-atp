@@ -17,17 +17,13 @@ export MKL_NUM_THREADS=1
 "${PROVIDER_TEST_PYTHON:-$provider_dir/.venv/bin/python}" - \
   "$provider_dir" "$integration_dir" <<'PY'
 from pathlib import Path
-import hashlib, json, sys
+import json, sys
 provider, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(root / 'src'))
+from omegaclaw.provider_inventory import digest
 runtime = json.loads((root/'deploy/runtime-manifest.json').read_text())['provider']
-files = json.loads((root/runtime['paired_manifest']['path']).read_text())['files']
-files.update(json.loads((root/runtime['replay_manifest']['path']).read_text())['files'])
-for extension in runtime.get('extensions', []):
-    files.update(json.loads((root/extension['manifest']['path']).read_text())['files'])
-for name, expected in files.items():
-    path = provider / name
-    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-        raise SystemExit('paired provider source differs: ' + name)
+if digest(provider) != runtime['inventory']['sha256']:
+    raise SystemExit('effective provider source differs from the construction manifest')
 print('Paired provider source matches the construction manifest.')
 PY
 cd "$provider_dir"
