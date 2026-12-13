@@ -19,17 +19,10 @@ import sys
 
 from .coverage_probe import write_report
 from .deployment_manifest import load_manifest, source_identity, require_image_sources
+from .two_round_qualification import assess_two_round, require_two_round
 
 CORE_JOBS = {'container-reference', 'core', 'coordinator-runtime', 'installed-package', 'mork-native', 'test (3.11)', 'test (3.13)'}
-NATIVE_MINIMUMS = {
-    'maths_ai/accepted_gnn/tests/test_local_applications.py': 7,
-    'maths_ai/accepted_gnn/tests/test_progress_guard.py': 2,
-    'maths_ai/formal/tests/test_progress_guard_native.py': 4,
-    'maths_ai/accepted_gnn/tests/test_constructed_actions.py': 2,
-    'maths_ai/formal/tests/test_constructed_native.py': 2,
-    'maths_ai/formal/tests/test_frozen_native.py': 2,
-    'maths_ai/formal/tests/test_replay_receipts.py': 6,
-}
+NATIVE_MINIMUMS = json.loads((Path(__file__).parent / 'config/provider-native-tests.json').read_text())
 REUSE_MINIMUMS = {'src/omegaclaw/tests/test_mathlib_reuse_integration.py': 5}
 
 
@@ -81,7 +74,7 @@ def require_live(record):
             or classification.get('live_refinement_verified') is not True
             or classification.get('execution_settled') is not True):
         raise ValueError('release refinement classification contradicts verification evidence')
-    for target in ('receiver', 'provider'):
+    for target in ('omega', 'receiver', 'provider'):
         restart = record.get(target) or {}
         if (restart.get('passed') is not True or restart.get('target') != target
                 or any(restart.get(key) is not True for key in ('identity_preserved', 'no_replacement_attempt',
@@ -131,10 +124,19 @@ def collect_ci(repository, run_id, *, execute=subprocess.check_output):
                 'native_execution': {'native': read_json('native/native/native-provider-coverage.json'),
                     'controlled_reuse': read_json('native/controlled-reuse/controlled-reuse-coverage.json')}}
             if result['release_evidence']['live_status'].get('execution_status') == 'passed':
+                def read_case(name):
+                    path = 'live/two-round/' + name
+                    if archive.namelist().count(path) != 1:
+                        raise ValueError('missing or ambiguous two-round evidence file: ' + name)
+                    return archive.read(path)
+                two_round = assess_two_round(read_case, result['release_evidence']['source'])
+                if json.loads(read_case('two-round.json')) != two_round:
+                    raise ValueError('retained two-round check differs from reconstructed evidence')
                 result['release_evidence']['live_checks'] = {
+                    'two_round': two_round,
                     'refinement': read_json('live/refinement/report.json'),
                     'replay': read_json('live/replay/replay-recovery-check.json'),
-                    **{target: read_json('live/' + target + '/restart-check.json') for target in ('receiver', 'provider')}}
+                    **{target: read_json('live/' + target + '/restart-check.json') for target in ('omega', 'receiver', 'provider')}}
     return result
 
 
@@ -176,6 +178,7 @@ def qualify(baseline, reproduction, core_ci, release_ci):
     require_image_sources(release_evidence.get('image_sources') or {}, baseline['source'])
     require_native(release_evidence.get('native_execution') or {})
     require_live(release_evidence.get('live_checks') or {})
+    require_two_round(release_evidence['live_checks'].get('two_round') or {}, baseline['source'])
     return {'format': 'persistent-atp-release-qualification-v1', 'qualified': True, 'commit': commit,
         'core_ci': require_remote(core_ci, commit, '.github/workflows/ci.yml', CORE_JOBS),
         'release_ci': require_remote(release_ci, commit, '.github/workflows/release-acceptance.yml', {'storage', 'native-and-live'}),

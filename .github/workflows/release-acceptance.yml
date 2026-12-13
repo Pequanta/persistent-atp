@@ -8,6 +8,10 @@ on:
         type: boolean
         default: false
         required: true
+      v3_case:
+        description: Predeclared theorem filename in fixtures/proof_probe without .json, required for live checks
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -52,6 +56,7 @@ jobs:
             --require src/artifacts/tests/test_schema.py --minimum src/artifacts/tests/test_schema.py=3 \
             --require src/artifacts/tests/test_integration_with_commit_gate.py \
             --minimum src/artifacts/tests/test_integration_with_commit_gate.py=1 \
+            --require src/artifacts/tests/test_postgres_download.py --minimum src/artifacts/tests/test_postgres_download.py=2 \
             --report .runs/release/storage.json -- -q src/artifacts/tests
       - uses: actions/upload-artifact@v4
         if: always()
@@ -94,10 +99,11 @@ jobs:
       - name: Run required live refinement and deployed recovery
         if: inputs.include_live
         env:
+          PERSISTENT_ATP_V3_CASE: ${{ inputs.v3_case }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: |
           uv run --locked --extra dev python -c 'import json; from pathlib import Path; Path(".runs/release/live-status.json").write_text(json.dumps({"execution_status":"started","release_qualified":False}))'
-          bash scripts/release-live-acceptance.sh .runs/release/live
+          uv run --locked --extra dev bash scripts/release-live-acceptance.sh .runs/release/live
           uv run --locked --extra dev python -c 'import json; from pathlib import Path; Path(".runs/release/live-status.json").write_text(json.dumps({"execution_status":"passed","release_qualified":False,"separate_machine_qualification":"pending"}))'
       - uses: actions/upload-artifact@v4
         if: always()

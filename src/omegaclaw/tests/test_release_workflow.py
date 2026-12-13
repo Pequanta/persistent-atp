@@ -45,7 +45,7 @@ def _run_live_release(tmp_path, *, fail_case=False, fail_stop=False):
     (scripts / 'release-live-acceptance.sh').write_bytes((ROOT / 'scripts/release-live-acceptance.sh').read_bytes())
     driver = '''#!/usr/bin/env bash
 set -euo pipefail
-if [[ "$1" == receiver || "$1" == provider ]]; then evidence=$2; else evidence=$1; fi
+if [[ "$1" == omega || "$1" == receiver || "$1" == provider ]]; then evidence=$2; else evidence=$1; fi
 stage=$(basename "$evidence")
 mkdir -p "$evidence"
 [[ ! -f "$TRACE/active" ]] || exit 90
@@ -56,7 +56,19 @@ if [[ "${FAIL_CASE:-0}" == 1 ]]; then exit 23; fi
 '''
     for name in ('test-container-case.sh', 'test-container-replay-delivery.sh', 'test-container-restart.sh'):
         (scripts / name).write_text(driver)
+    for name in ('scripts/check-acceptance-policies.py', 'fixtures/proof_probe/truth.json', 'docs/deployment-qualification/bounded-v3.json'):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes((ROOT / name).read_bytes())
     binary = tmp_path / 'bin'; binary.mkdir()
+    checker = binary / 'checker'
+    checker.write_text('''#!/usr/bin/env bash
+set -eu
+if [[ $1 == scripts/check-acceptance-policies.py ]]; then exec python "$@"; fi
+[[ "$1 $2" == "-m omegaclaw.two_round_qualification" ]]
+[[ -e "$3/policy.json" && -e "$3/spec.json" && ! -e "$TRACE/active" ]]
+touch "$TRACE/checked"
+''')
+    checker.chmod(0o755)
     (binary / 'python').symlink_to(sys.executable)
     docker = binary / 'docker'
     docker.write_text('''#!/usr/bin/env bash
@@ -70,6 +82,8 @@ rm "$TRACE/active"
 ''')
     docker.chmod(0o755)
     env = {**os.environ, 'PATH': str(binary) + os.pathsep + os.environ['PATH'], 'TRACE': str(tmp_path),
+        'PERSISTENT_ATP_PYTHON': str(checker), 'PERSISTENT_ATP_V3_CASE': 'truth',
+        'PYTHONPATH': str(ROOT / 'src') + os.pathsep + str(ROOT / 'packages/persistent-atp-client/src'),
         'PERSISTENT_ATP_RELEASE_RUN_ID': 'test', 'DEEPSEEK_API_KEY': 'test-only',
         'FAIL_CASE': str(int(fail_case)), 'FAIL_STOP': str(int(fail_stop))}
     result = subprocess.run(['bash', str(scripts / 'release-live-acceptance.sh'), str(tmp_path / 'evidence')],
@@ -80,8 +94,10 @@ rm "$TRACE/active"
         assert [row for row in events if row.startswith('start:')] == ['start:refinement']
     else:
         assert result.returncode == 0, result.stderr
-        assert [row.split(':')[0] for row in events] == ['start', 'logs', 'down'] * 4
-        assert [events[i] for i in range(0, 12, 3)] == ['start:refinement', 'start:replay', 'start:receiver', 'start:provider']
+        assert [row.split(':')[0] for row in events] == ['start', 'logs', 'down'] * 6
+        assert (tmp_path / 'checked').exists()
+        assert events[::3] == ['start:refinement', 'start:two-round', 'start:replay',
+                               'start:omega', 'start:receiver', 'start:provider']
     if not fail_stop: assert not (tmp_path / 'active').exists()
     assert (tmp_path / 'evidence/refinement/final-compose.log').is_file()
     assert (tmp_path / 'evidence/refinement/cleanup.log').is_file()

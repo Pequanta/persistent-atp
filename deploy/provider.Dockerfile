@@ -20,6 +20,7 @@ COPY --from=assets --chown=10001:10001 /opt/atp /opt/atp
 COPY --from=admin /opt/atp/admin /opt/atp/admin
 COPY --from=admin /opt/atp/runtime-source.json /opt/atp/runtime-source.json
 COPY --from=admin /wheels /opt/atp/wheels
+COPY src/omegaclaw/config/provider-native-tests.json /opt/atp/config/
 COPY deploy/config/ /opt/atp/config/
 COPY deploy/runtime-manifest.json examples/formal_v2/constructed-deployments.json /opt/atp/config/
 COPY deploy/provider-runtime.py /opt/atp/provider-runtime.py

@@ -11,7 +11,7 @@ import tarfile
 import time
 import urllib.request
 
-from omegaclaw.deployment_manifest import load_manifest
+from omegaclaw.deployment_manifest import assemble_provider, load_manifest
 
 ROOT = Path('/build')
 MANIFEST = ROOT / 'deploy/runtime-manifest.json'
@@ -91,28 +91,7 @@ def main():
     else:
         provider = Path(manifest['paths']['provider'])
         checkout(manifest['provider']['source'], provider)
-        run('git', 'apply', str(ROOT / manifest['provider']['patch']['path']), cwd=provider)
-        paired = json.loads((ROOT / manifest['provider']['paired_manifest']['path']).read_text())
-        for name, expected in paired['files'].items():
-            if hashlib.sha256((provider / name).read_bytes()).hexdigest() != expected:
-                raise ValueError('paired provider source mismatch: ' + name)
-        receipts = json.loads((ROOT / manifest['provider']['replay_manifest']['path']).read_text())
-        for name, expected in receipts['base_files'].items():
-            if hashlib.sha256((provider / name).read_bytes()).hexdigest() != expected:
-                raise ValueError('replay extension base source mismatch: ' + name)
-        run('git', 'apply', str(ROOT / manifest['provider']['replay_patch']['path']), cwd=provider)
-        for name, expected in receipts['files'].items():
-            if hashlib.sha256((provider / name).read_bytes()).hexdigest() != expected:
-                raise ValueError('replay extension source mismatch: ' + name)
-        for extension in manifest['provider'].get('extensions', []):
-            metadata = json.loads((ROOT / extension['manifest']['path']).read_text())
-            for name, expected in metadata['base_files'].items():
-                if hashlib.sha256((provider / name).read_bytes()).hexdigest() != expected:
-                    raise ValueError('provider extension base mismatch: ' + name)
-            run('git', 'apply', str(ROOT / extension['patch']['path']), cwd=provider)
-            for name, expected in metadata['files'].items():
-                if hashlib.sha256((provider / name).read_bytes()).hexdigest() != expected:
-                    raise ValueError('provider extension source mismatch: ' + name)
+        assemble_provider(ROOT, manifest, provider)
         run('uv', 'sync', '--locked', '--extra', 'cpu', '--project', str(provider), '--python', sys.executable)
 
 

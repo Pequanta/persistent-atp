@@ -98,17 +98,33 @@ def binding_configuration(manifest):
     return {'binding_verified': True}
 
 
+def observe(state, *, frontiers=False):
+    """Read a dedicated qualification installation, including its persisted queues on request."""
+    with sqlite3.connect((state / 'formal_runs.sqlite3').as_uri() + '?mode=ro', uri=True) as database:
+        database.row_factory = sqlite3.Row
+        database.execute('PRAGMA query_only=1')
+        database.execute('BEGIN')
+        result = {name: [dict(row) for row in database.execute('SELECT * FROM ' + name)]
+                  for name in ('runs', 'attempts', 'replays', 'replay_operations')}
+    if frontiers:
+        result['frontiers'] = []
+        for path in sorted((state / 'frozen-frontiers').glob('*.json')):
+            with path.open('rb') as file:
+                raw = file.read(64 * 1024 * 1024 + 1)
+            if len(raw) > 64 * 1024 * 1024:
+                raise ValueError('oversized frozen frontier')
+            result['frontiers'].append(json.loads(raw))
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('assets', 'binding', 'start', 'probe', 'native-test', 'observe'))
+    parser.add_argument('--frontiers', action='store_true')
     args = parser.parse_args()
     manifest = json.loads(MANIFEST.read_text())
     if args.command == 'observe':
-        with sqlite3.connect('file:/var/lib/atp/provider/formal/formal_runs.sqlite3?mode=ro', uri=True) as database:
-            database.row_factory = sqlite3.Row
-            database.execute('PRAGMA query_only=1')
-            print(json.dumps({name: [dict(row) for row in database.execute('SELECT * FROM ' + name)]
-                for name in ('runs', 'attempts', 'replays', 'replay_operations')}, sort_keys=True))
+        print(json.dumps(observe(Path('/var/lib/atp/provider/formal'), frontiers=args.frontiers), sort_keys=True))
         return
     if args.command == 'probe':
         with urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=5) as response:
@@ -121,12 +137,9 @@ def main():
             'MATHS_AI_FROZEN_SOURCE_ROOT': '/opt/atp/native/mathlib',
             'MATHS_AI_FROZEN_PANTOGRAPH': '/opt/atp/native/pantograph',
             'MATHS_AI_FROZEN_IMPORTS': 'Init,Mathlib', 'MATHS_AI_CONSTRUCTION_REQUIRED': '1'}
-        scopes = ['maths_ai/accepted_gnn/tests/test_local_applications.py', 'maths_ai/accepted_gnn/tests/test_progress_guard.py', 'maths_ai/formal/tests/test_progress_guard_native.py', 'maths_ai/accepted_gnn/tests/test_constructed_actions.py',
-            'maths_ai/formal/tests/test_constructed_native.py', 'maths_ai/formal/tests/test_frozen_native.py',
-            'maths_ai/formal/tests/test_replay_receipts.py']
+        scopes = json.loads(Path('/opt/atp/config/provider-native-tests.json').read_text())
         command = [sys.executable, '/opt/atp/required-tests.py']
-        for scope in scopes:
-            minimum = 6 if scope.endswith('test_replay_receipts.py') else 2
+        for scope, minimum in scopes.items():
             command.extend(['--require', scope, '--minimum', scope + '=' + str(minimum)])
         command.extend(['--report', '/evidence/native-provider-coverage.json', '--', '-q', '--tb=short', '-p', 'no:cacheprovider', *scopes])
         os.chdir('/opt/atp/provider')

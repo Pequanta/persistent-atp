@@ -37,6 +37,8 @@ RUN --mount=type=cache,target=/root/.cache/uv uv export --locked --no-dev --extr
 FROM reference AS acceptance
 COPY --from=acceptance-packages /opt/atp/venv /opt/atp/venv
 COPY fixtures/proof_probe/ /cases/
+COPY scripts/check-acceptance-policies.py docs/deployment-qualification/bounded-v3.json /opt/atp/
+RUN --network=none python /opt/atp/check-acceptance-policies.py /cases/truth.json /opt/atp/bounded-v3.json
 ENTRYPOINT ["python", "-m", "omegaclaw.container_acceptance"]
 
 FROM persistent-atp/native-assets:local AS native-assets
@@ -47,6 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=persistent-packages /opt/atp/venv /opt/atp/venv
 COPY --from=native-assets --chown=10001:10001 /opt/atp/native /opt/atp/native
 COPY --from=native-assets --chown=10001:10001 /opt/atp/toolchain /opt/atp/toolchain
+COPY --from=native-assets /opt/atp/provider/uv.lock /opt/atp/provider/pyproject.toml /opt/atp/provider/
 COPY --from=native-assets /opt/atp/provider/maths_ai /opt/atp/provider/maths_ai
 ENV PATH=/opt/atp/toolchain/bin:/opt/atp/venv/bin:$PATH \
     ELAN_HOME=/opt/atp/toolchain GIT_OPTIONAL_LOCKS=0

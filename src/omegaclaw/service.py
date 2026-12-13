@@ -629,6 +629,12 @@ class OperationService:
             self.store.release_lease(proof_id, lease_id, fencing_token=token)
 
     def _status(self, proof_id: str) -> dict:
+        # A bounded task can ask for status between checkpoints while another
+        # thread polls the same journal connection. Read one coherent revision.
+        with self.lock:
+            return self._locked_status(proof_id)
+
+    def _locked_status(self, proof_id: str) -> dict:
         self.catch_up(proof_id)
         revision, event_hash = self.store.head(proof_id)
         claim = self.view.node(f"{proof_id}/c-1")

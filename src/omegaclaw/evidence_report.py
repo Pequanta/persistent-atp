@@ -61,7 +61,7 @@ def search_metadata(service, proof):
     return rows
 
 
-def classify_export(raw, final, *, operations=(), expected_spec=None, source=None):
+def classify_export(raw, final, *, operations=(), expected_spec=None, expected_policy=None, source=None):
     from .coverage_probe import stages
     bundle, service = exported_service(raw)
     proof = bundle['proof_id']
@@ -112,6 +112,8 @@ def classify_export(raw, final, *, operations=(), expected_spec=None, source=Non
                 try:
                     operation = bounded_operation(final, operations)
                     policy = bounded_audit(service, proof, operation)['policy']
+                    if expected_policy is not None and policy != expected_policy:
+                        raise ValueError('refinement audit differs from the submitted policy')
                     refinement = assess_refinement_export(raw, final, policy,
                         literal_target=service.view.node(proof + '/c-1').fields['claim_text'], operations=operations)
                 except (ValueError, KeyError, TypeError) as error:

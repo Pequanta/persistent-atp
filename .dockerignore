@@ -6,6 +6,11 @@
 !compose.yaml
 !compose.full.yaml
 !compose.mcts.yaml
+!docs/
+docs/**
+!docs/deployment-qualification/
+docs/deployment-qualification/**
+!docs/deployment-qualification/bounded-v3.json
 !src/
 !src/**
 !schemas/

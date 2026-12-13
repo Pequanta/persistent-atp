@@ -18,5 +18,7 @@ env -u PYTHONPATH PYTHON_DOTENV_DISABLED=1 "$python" -m omegaclaw.deployment_man
   prepare-tokenizer --destination "$destination/tokenizer"
 mkdir "$destination/elsewhere"
 cd "$destination/elsewhere"
+env -u PYTHONPATH PYTHON_DOTENV_DISABLED=1 "$python" "$repo/scripts/check-acceptance-policies.py" \
+  "$repo/fixtures/proof_probe/truth.json" "$repo/docs/deployment-qualification/bounded-v3.json"
 env -u PYTHONPATH PYTHON_DOTENV_DISABLED=1 TIKTOKEN_CACHE_DIR="$destination/tokenizer" \
   "$python" "$repo/scripts/installed-package-probe.py" "$repo" "$destination"

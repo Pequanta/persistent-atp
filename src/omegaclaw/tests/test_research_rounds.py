@@ -202,3 +202,61 @@ def test_first_parent_success_stops_rounds(bounded_case,monkeypatch):
     _, rebuilt = exported_service(service.artifacts.get(service._export(proof,'default')['export_artifact']))
     report=bounded_audit(rebuilt,proof,result)
     assert verified_rounds(rebuilt,report,result,'reference')['formal_verified']
+
+
+@pytest.mark.parametrize('early', [False, True])
+def test_release_evidence_requires_two_checked_rounds(bounded_case, monkeypatch, early):
+    from hashlib import sha256
+    from omegaclaw.tests.test_deployed_refinement import coordinator_report
+    from omegaclaw.tests.test_production_intake import SPEC
+    from omegaclaw.probe_inputs import task_request
+    from omegaclaw.evidence_report import classify_export
+    from omegaclaw.two_round_qualification import POLICY, assess_two_round, NotExercised
+
+    service, proof, _, backend, request = bounded_case
+    original = backend.run
+    configure(bounded_case, monkeypatch)
+    if early:
+        monkeypatch.setattr(backend, 'run', original)
+    outcome = run(bounded_case)
+    raw = service.artifacts.get(service._export(proof, 'default')['export_artifact'])
+    final, operations = coordinator_report({**outcome, 'execution_settled': True})
+    policy = json.loads(request['arguments']['policy'])
+    frame = {'type': 'user_message', 'seq': 1, 'text': SPEC['theorem'],
+             'persistent_atp_task': task_request(SPEC, 'reference', 600, policy=policy)}
+    def encode(value):
+        return json.dumps(value).encode()
+    files = {'input.json': encode(frame), 'operations.json': encode(operations),
+             'proof-export.json': raw, 'case.txt': b'truth', 'spec.json': encode(SPEC),
+             'policy.json': encode(policy)}
+    source = {'sha256': '1'*64, 'files': {'fixtures/proof_probe/truth.json': sha256(files['spec.json']).hexdigest(),
+                                          POLICY: sha256(files['policy.json']).hexdigest()}}
+    classification = classify_export(raw, final, operations=operations, expected_spec=SPEC,
+                                     source={'inventory': source, 'revision': None})
+    status = {'formal_verified': True, 'proof_id': proof, 'revision': final['revision'],
+              'journal_hash': final['event_hash'], 'literal_target': SPEC['theorem']}
+    report = {'passed': True, 'expectation': 'verified-refinement', 'final': final, 'status': status,
+              'classification': classification, 'refinement': classification['refinement']}
+    files['report.json'] = encode(report)
+    if early:
+        with pytest.raises(NotExercised):
+            assess_two_round(files.__getitem__, source)
+        return
+    checked = assess_two_round(files.__getitem__, source)
+    assert len(set(checked['certificate_ids'])) == 3 and len(checked['research_requests']) == 2
+    # A different, internally consistent submission cannot borrow this proof.
+    other = policy | {'total_search_steps': policy['total_search_steps'] + 1}
+    other_frame = frame | {'persistent_atp_task': task_request(SPEC, 'reference', 600, policy=other)}
+    other_source = source | {'files': source['files'] | {POLICY: sha256(encode(other)).hexdigest()}}
+    other_report = report | {'classification': classification | {
+        'source': {'inventory': other_source, 'revision': None}}}
+    changed = files | {'policy.json': encode(other), 'input.json': encode(other_frame),
+                       'report.json': encode(other_report)}
+    with pytest.raises(ValueError, match='reconstructed export'):
+        assess_two_round(changed.__getitem__, other_source)
+    for name, value in [('operations.json', b'[]'), ('case.txt', b'other'),
+                        ('input.json', encode(frame | {'text':'False'})),
+                        ('report.json', encode(report | {'refinement': {}})),
+                        ('report.json', encode(report | {'status': status | {'revision': 0}}))]:
+        with pytest.raises(ValueError):
+            assess_two_round((files | {name: value}).__getitem__, source)

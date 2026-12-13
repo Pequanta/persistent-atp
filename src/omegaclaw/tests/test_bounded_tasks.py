@@ -63,3 +63,31 @@ def test_opt_in_v2_task_preserves_policy_version_on_the_wire(tmp_path):
         assert len(sent)==1 and sent[0].action.policy==policy
         assert done['cycles']==2 and done['research']==1
     finally:adapter.client.close()
+
+
+@pytest.mark.parametrize('version', [1, 2, 3])
+def test_acceptance_client_preserves_omega_and_sdk_policy(tmp_path, version):
+    from omegaclaw.probe_inputs import DEFAULT_POLICY, task_request
+    from persistent_atp_client.models import refinement_policy_from_dict
+    policy = dict(DEFAULT_POLICY)
+    if version == 2:
+        policy.update(version=2, max_candidate_ordinals=2)
+    if version == 3:
+        policy.update(version=3, max_parent_attempts=3, max_research=2,
+                      total_search_steps=240, total_replay_steps=320)
+    frame = task_request(SPEC, 'reference', policy=policy)
+    assert frame['refinement_policy'] == f'bounded-v{version}'
+    port = BoundedTaskPort()
+    adapter = OmegaAdapter(port, workspace='reference', cache_path=tmp_path/'omega.json')
+    try:
+        for i, invalid in enumerate([{'refinement_policy': 'bounded-v2' if version == 1 else 'bounded-v1'},
+                                     {'max_cycles': 1}, {'max_research': 0}]):
+            with pytest.raises(ValueError):
+                adapter.tasks.accept('channel', f'invalid-{i}', frame | invalid)
+        assert not port.requests
+        task = adapter.tasks.accept('channel', 'probe', frame)
+        finish(adapter, task)
+        sent, = [r for r in port.requests if r.action.kind == 'bounded-refine']
+        assert sent.action.policy == refinement_policy_from_dict(policy)
+    finally:
+        adapter.client.close()

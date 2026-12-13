@@ -615,10 +615,15 @@ class OmegaAdapter:
             return reports
         except (ClientError, ValueError, TypeError, KeyError) as exc:
             failures = row.get("observation_failures", 0) + 1
-            self.state.patch(identity, observation_failures=failures,
+            # Retain the typed failure across a restart. Exception text may
+            # contain arbitrary remote payloads, credentials or private paths.
+            error = self.error(exc, identity, row["ref"])
+            error.update(exception_type=type(exc).__name__, cursor=row.get("cursor"),
+                         event_sequence=row.get("event_sequence"))
+            self.state.patch(identity, observation_failures=failures, last_error=error,
                 observation_retry_at=self._clock() + min(30, self.retry_base_seconds * 2 ** min(failures - 1, 6)),
                 observation_suspended=not (isinstance(exc, ClientError) and exc.retryable))
-            return [self.error(exc, identity, row["ref"])]
+            return [error]
 
     def stage_report(self, identity, report):
         def stage(data):

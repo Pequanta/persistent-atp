@@ -1,10 +1,13 @@
 """Hard-stop a provider mid-search, reopen its actual journal and independently replay."""
 import asyncio
+import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -63,10 +66,11 @@ async def control(directory, restart):
     if not restart:
         save = Frontier.save
 
-        def stop_after_split(self, report, queue, *rest):
-            save(self, report, queue, *rest)
+        def stop_after_split(self, report, queue, *rest, **options):
+            save(self, report, queue, *rest, **options)
             if len(report["nodes"]) == 2 and len(queue) == 2:
                 assert len(report["nodes"][1]["goals"]) == 2
+                (directory / "signal.json").write_text(json.dumps({"at": time.time()}))
                 os._exit(73)
         Frontier.save = stop_after_split
 
@@ -110,5 +114,19 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as tmp:
             env = {**os.environ, "TMPDIR": tmp, "MATHS_AI_FROZEN_RECOVERY": "1"}
             cmd = [sys.executable, "-B", __file__, tmp]
+            observe = runpy.run_path(str(ROOT / "deploy/provider-runtime.py"))["observe"]
             assert subprocess.run(cmd + ["initial"], env=env, timeout=120).returncode == 73
+            before = observe(Path(tmp), frontiers=True)
             subprocess.run(cmd + ["restart"], env=env, check=True, timeout=120)
+            after = observe(Path(tmp), frontiers=True)
+            signal = json.loads((Path(tmp) / "signal.json").read_text())
+            sys.path.insert(0, str(ROOT / "src"))
+            from omegaclaw.frontier_qualification import assess_frontier
+            checked = assess_frontier(before, after, signal_at=signal["at"])
+            print(json.dumps(checked, sort_keys=True))
+            if os.environ.get("PERSISTENT_ATP_RESTART_EVIDENCE"):
+                out = Path(os.environ["PERSISTENT_ATP_RESTART_EVIDENCE"])
+                out.mkdir(parents=True, exist_ok=False)
+                for name, value in (("provider-stopped", before), ("provider-after-restart", after),
+                                    ("restart-signal", signal), ("restart-check", checked)):
+                    (out / (name + ".json")).write_text(json.dumps(value, sort_keys=True) + "\n")

@@ -1,0 +1,1416 @@
+diff --git a/maths_ai/accepted_gnn/best_first.py b/maths_ai/accepted_gnn/best_first.py
+index 38628981e9693c8e05feff3c17305b27266c9850..aa52e11990434e49da204f2a7b22a8e2a11301e8 100644
+--- a/maths_ai/accepted_gnn/best_first.py
++++ b/maths_ai/accepted_gnn/best_first.py
+@@ -1,6 +1,7 @@
+ """Frozen GNN 1315dca parent/action best-first search, reused by formal runs."""
+ 
+ import asyncio
++from collections import deque
+ from dataclasses import asdict, dataclass
+ import hashlib
+ import heapq
+@@ -11,7 +12,7 @@ from types import SimpleNamespace
+ 
+ from .frontier import charged, validate_state
+ 
+-from maths_ai.gnn_inference.atp_lean_gnn.native_session import LiveStateError, TacticFailure
++from maths_ai.gnn_inference.atp_lean_gnn.native_session import LiveStateError, TacticFailure, NoProgress
+ from maths_ai.gnn_inference.atp_lean_gnn.proof_tasks import checked_header
+ from maths_ai.hybrid_reasoner.tactic_budget import TacticBudgetExhausted
+ 
+@@ -57,8 +58,10 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+         "retrieval_text_policy": "live_pretty_fields_v1", "status": "running", "proof_verified": False,
+         "model_calls": 0, "model_responses": 0, "tactic_trials": 0, "model_seconds": 0.0,
+         "nodes": [], "expansions": [], "trials": [], "verifications": [], "accepted_path": [],
+-        "pruned_depth": 0, "duplicate_candidates": 0, "frontier_size": 0}
++        "pruned_depth": 0, "duplicate_candidates": 0, "frontier_size": 0, "validated_noops": 0, "application_eligible": 0,
++        "applications_generated": 0, "applications_tried": 0, "applications_on_witness": 0}
+     frontier, snapshots = [], {}
++    reserved, dispatched = deque(), set()
+     sequence, call_limited = 0, False
+ 
+     deadline = time.time() + budget.seconds
+@@ -74,6 +77,9 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+         frontier = [(cost, seq, parent, SimpleNamespace(code=code))
+                     for cost, seq, parent, code in saved["queue"]]
+         heapq.heapify(frontier)
++        for cost, seq, parent, data in saved["reserved"]:
++            reserved.append((cost, seq, parent, SimpleNamespace(code=data["code"], to_dict=data.copy)))
++        dispatched.update((t["parent"], t["code"]) for t in report["trials"])
+         report["restorations"] += 1
+         if report.get("reconstructing"):
+             report["uncertain_issue"] = True
+@@ -90,9 +96,9 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+ 
+     def save():
+         report["seconds"] = time.monotonic() - started
+-        report["frontier_size"] = len(frontier)
++        report["frontier_size"] = len(frontier) + len(reserved)
+         if recovery and report["nodes"]:
+-            recovery.save(report, frontier, sequence, call_limited, next_expansion, deadline)
++            recovery.save(report, frontier, sequence, call_limited, next_expansion, deadline, reserved=reserved)
+         if checkpoint is not None:
+             checkpoint(report)
+ 
+@@ -139,6 +145,14 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+             expansion["candidates"].append({**candidate.to_dict(), "path_cost": cost})
+             heapq.heappush(frontier, (cost, sequence, identity, candidate))
+             sequence += 1
++        expansion['local_applications'] = getattr(prediction, 'application_summary', None)
++        summary = expansion['local_applications'] or {}
++        report['application_eligible'] += summary.get('eligible', 0)
++        report['applications_generated'] += summary.get('generated', 0)
++        for application in getattr(prediction, 'reserved', ()):
++            reserved.append((node['cost'], sequence, identity, application))
++            expansion.setdefault('reserved_applications', []).append(application.to_dict())
++            sequence += 1
+         save()
+ 
+     try:
+@@ -171,7 +185,7 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+             report["nodes"].append({"id": 0, "parent": None, "action": None, "cost": 0.0,
+                 "depth": 0, "state_id": root.state_id, "goals": list(root.goals)})
+             expand(0)
+-        while frontier:
++        while frontier or reserved:
+             if remaining() <= 0:
+                 report["status"] = "time_budget"
+                 break
+@@ -181,15 +195,29 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+             if len(report["nodes"]) >= budget.nodes:
+                 report["status"] = "node_budget"
+                 break
+-            cost, _, parent, candidate = heapq.heappop(frontier)
++            is_reserved = bool(reserved)
++            cost, _, parent, candidate = reserved.popleft() if is_reserved else heapq.heappop(frontier)
++            if (parent, candidate.code) in dispatched: continue
++            dispatched.add((parent, candidate.code))
+             report["tactic_trials"] += 1
+             trial = {"parent": parent, "code": candidate.code, "path_cost": cost, "status": "pending"}
++            trial['id'] = len(report['trials'])
++            if is_reserved:
++                trial['construction'] = candidate.to_dict()
++                report['applications_tried'] += 1
++            executed = getattr(session, 'executed_code', lambda parent, code: code)(snapshots[parent], candidate.code)
++            trial['executed_code'] = executed
+             report["trials"].append(trial)
+             save()
+             trial_started = time.monotonic()
+             try:
+                 child = await asyncio.wait_for(session.step(snapshots[parent], candidate.code),
+                     timeout=max(min(session.timeout, remaining()), .001))
++            except NoProgress as error:
++                trial.update(status="no_progress", guard="single-goal-norm-num-v1")
++                report["validated_noops"] += 1
++                save()
++                continue
+             except TacticFailure as error:
+                 trial.update(status="lean_error", error=str(error))
+                 save()
+@@ -198,7 +226,7 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+                 trial["seconds"] = time.monotonic() - trial_started
+             identity = len(report["nodes"])
+             snapshots[identity] = child
+-            node = {"id": identity, "parent": parent, "action": candidate.code, "cost": cost,
++            node = {"id": identity, "parent": parent, "action": executed, "cost": cost,
+                 "depth": report["nodes"][parent]["depth"] + 1, "state_id": child.state_id, "goals": list(child.goals)}
+             report["nodes"].append(node)
+             trial.update(status="executed", child=identity, pending_goals=len(child.goals))
+@@ -218,6 +246,11 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+                 report["verifications"].append({"node": identity, **verdict})
+                 if verdict.get("status") == "passed":
+                     report.update(status="solved", proof_verified=True, winning_node=identity, accepted_path=path)
++                    ancestry = set()
++                    cursor = identity
++                    while report["nodes"][cursor]["parent"] is not None:
++                        ancestry.add(cursor); cursor = report["nodes"][cursor]["parent"]
++                    report["applications_on_witness"] = sum(t.get("child") in ancestry and "construction" in t for t in report["trials"])
+                     break
+                 node["verification_rejected"] = True
+                 save()
+@@ -244,5 +277,6 @@ async def search_gnn(policy, session, header, verifier, *, budget=None, checkpoi
+             report["trials"][-1]["status"] = "interrupted"
+         raise
+     finally:
++        report["reserved_application_cutoffs"] = [{"parent": p, "code": a.code, "reason": report["status"]} for _, _, p, a in reserved]
+         save()
+     return report
+diff --git a/maths_ai/accepted_gnn/constructed_actions.py b/maths_ai/accepted_gnn/constructed_actions.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a941e8b07bb420ef4c84fe30fcaf4400e1bb1e32
+--- /dev/null
++++ b/maths_ai/accepted_gnn/constructed_actions.py
+@@ -0,0 +1,117 @@
++"""Bounded, versioned Lean action grammar; model references never name binders."""
++
++from dataclasses import dataclass
++
++from maths_ai.lean_replay.sexp import parse_sexp_string
++from .flat_actions import FlatReference, RenderError, _name_parts, resolve_references
++
++VERSION = "constructed-best-first-v1"
++
++
++@dataclass(frozen=True)
++class ActionRule:
++    minimum: int
++    maximum: int
++    kind: str = "term"
++    local_only: bool = False
++
++
++RULES = {}
++for _name in ("rfl", "assumption", "trivial", "constructor", "left", "right", "exfalso",
++              "contradiction", "decide", "omega", "ring", "ring_nf", "norm_cast", "push_cast",
++              "positivity", "push_neg", "aesop"):
++    RULES[_name] = ActionRule(0, 0)
++for _name in ("simp", "simpa", "norm_num", "linarith", "nlinarith", "field_simp", "dsimp", "simp_all"):
++    RULES[_name] = ActionRule(0, 3, "list")
++for _name in ("rw", "rewrite", "rwa", "erw", "simp_rw", "rw_mod_cast"):
++    RULES[_name] = ActionRule(1, 3, "list")
++for _name in ("exact", "apply", "refine", "specialize", "change", "show"):
++    RULES[_name] = ActionRule(1, 3)
++for _name in ("cases", "induction"):
++    RULES[_name] = ActionRule(1, 1, local_only=True)
++for _name in ("use", "existsi"):
++    RULES[_name] = ActionRule(1, 1)
++for _name in ("intro", "intros", "rintro", "funext", "ext"):
++    RULES[_name] = ActionRule(0, 0, "binder")
++RULES["rcases"] = ActionRule(1, 1, "pattern", local_only=True)
++
++
++def rule_for(tactic):
++    try:
++        return RULES[tactic]
++    except (KeyError, TypeError):
++        raise RenderError("unsupported_action_form") from None
++
++
++def expression(text):
++    try:
++        return parse_sexp_string(text)
++    except (ValueError, TypeError, IndexError, RecursionError) as exc:
++        raise RenderError("invalid_model_expression") from exc
++
++
++def head_constant(expr):
++    while isinstance(expr, list) and expr and expr[0] == ":app":
++        expr = expr[1]
++    return expr[1] if isinstance(expr, list) and len(expr) == 2 and expr[0] == ":c" else None
++
++
++def fresh_names(context, count):
++    occupied = set()
++    for item in context:
++        name = item.get("userName", item.get("user_name", ""))
++        if name:
++            occupied.add(tuple(_name_parts(name)))
++    names, index = [], 0
++    while len(names) < count:
++        name = f"atp_h{index}"
++        index += 1
++        if (name,) not in occupied:
++            names.append(name)
++            occupied.add((name,))
++    return tuple(names)
++
++
++def reference_allowed(tactic, reference, payload):
++    """Resolve against this immutable goal observation, never a cached display name."""
++    rule = rule_for(tactic)
++    if rule.local_only and reference.source != "local":
++        raise RenderError("local_reference_required")
++    resolve_references([reference], payload["vars"])
++    if rule.kind == "pattern":
++        item = next((v for v in payload["vars"] if v["contextIndex"] == reference.identity), None)
++        if item is None or head_constant(expression(item["type"]["modelSexp"])) not in {"And", "Exists"}:
++            raise RenderError("unsupported_decomposition_type")
++
++
++@dataclass(frozen=True)
++class ConstructedAction:
++    code: str
++    fresh_names: tuple[str, ...] = ()
++
++
++def construct_action(tactic, references, payload, *, max_args=3):
++    rule = rule_for(tactic)
++    count = len(references)
++    if not rule.minimum <= count <= min(rule.maximum, max_args):
++        raise RenderError("invalid_argument_count")
++    for reference in references:
++        reference_allowed(tactic, reference, payload)
++    arguments = resolve_references(references, payload["vars"])
++    names = ()
++    if rule.kind == "binder":
++        target = expression(payload["target"]["modelSexp"])
++        if tactic not in {"ext", "funext"} and (not isinstance(target, list) or len(target) != 5 or target[0] != ":forall"):
++            raise RenderError("binder_target_required")
++        decompose = tactic == "rintro" and head_constant(target[3]) in {"And", "Exists"}
++        names = fresh_names(payload["vars"], 2 if decompose else 1)
++        pattern = "⟨" + ", ".join(names) + "⟩" if decompose else names[0]
++        code = f"{tactic} {pattern}"
++    elif rule.kind == "pattern":
++        names = fresh_names(payload["vars"], 2)
++        code = f"{tactic} {arguments[0]} with ⟨{', '.join(names)}⟩"
++    elif rule.kind == "list" and arguments:
++        code = f"{tactic} [{', '.join(arguments)}]"
++    else:
++        code = " ".join((tactic, *arguments))
++    return ConstructedAction(code, names)
+diff --git a/maths_ai/accepted_gnn/constructed_policy.py b/maths_ai/accepted_gnn/constructed_policy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..eabfa4892c95ca40f2ad37fc2792e1fbf705057a
+--- /dev/null
++++ b/maths_ai/accepted_gnn/constructed_policy.py
+@@ -0,0 +1,152 @@
++"""Opt-in construction policy using the unchanged published neural weights.
++
++Length selection masks impossible counts. Scores retain the original count
++probability and condition reference selection on the playable pool. The frozen
++policy and its published action/parity fixtures remain unchanged.
++"""
++
++from dataclasses import dataclass, replace
++import math
++from types import SimpleNamespace
++
++import torch
++import torch.nn.functional as F
++
++from maths_ai.gnn_inference.atp_lean_gnn.joint_source_decoder import (
++    CandidateSource, SourceCandidates, argument_count_logits, initial_decoder_state,
++    local_type_signals, source_logits, goal_first_text,
++)
++from .flat_policy import LiveCandidate, LiveJointPolicy, prepare_live_goal
++from .flat_actions import FlatReference, RenderError
++from .constructed_actions import VERSION, construct_action, reference_allowed, rule_for
++from maths_ai.gnn_inference.atp_lean_gnn.native_session import LiveStateError
++
++
++@dataclass(frozen=True)
++class ConstructedCandidate(LiveCandidate):
++    fresh_names: tuple = ()
++
++    def to_dict(self):
++        return {**super().to_dict(), "construction": {"version": VERSION,
++            "fresh_names": list(self.fresh_names), "reference_count": len(self.references),
++            "score": "original-count-and-feasible-reference-log-probability"}}
++
++
++def decode_constructed(policy, state, tactic_id, pool, *, counts):
++    """Greedy feasible count plus neural reference choices; no fabricated refs."""
++    hidden = initial_decoder_state(policy, state, tactic_id)
++    logits = argument_count_logits(policy, hidden)
++    feasible = [n for n in counts if n < logits.numel() and (n == 0 or pool.local_ids or pool.lemma_ids)
++                and bool(torch.isfinite(logits[n]))]
++    if not feasible:
++        raise RenderError("no_feasible_argument_count")
++    count = max(feasible, key=lambda n: (float(logits[n]), -n))
++    score = F.log_softmax(logits, dim=0)[count]
++    arguments = []
++    for step in range(count):
++        sources, local, library, adapted = source_logits(policy, hidden, pool, step=step)
++        if not bool(torch.isfinite(sources).any()):
++            raise RenderError("incomplete_decode")
++        source = int(sources.argmax())
++        choices = local if source == 0 else library
++        if not choices.numel() or not bool(torch.isfinite(choices).any()):
++            raise RenderError("incomplete_decode")
++        position = int(choices.argmax())
++        score = score + F.log_softmax(sources, dim=0)[source] + F.log_softmax(choices, dim=0)[position]
++        identity = (pool.local_ids if source == 0 else pool.lemma_ids)[position]
++        arguments.append((CandidateSource.LOCAL if source == 0 else CandidateSource.LIBRARY, identity))
++        feedback = pool.local_vectors[position] if source == 0 else adapted[position]
++        hidden = policy.pointer.argument_selector.gru(feedback.view(1, -1), hidden)
++    return arguments, score
++
++
++class ConstructedPolicy(LiveJointPolicy):
++    @torch.no_grad()
++    def predict(self, payload, *, top_k=8):
++        if type(top_k) is not int or top_k < 1:
++            raise ValueError("top_k must be positive")
++        try:
++            goal, dag, batch, local_nodes, text, _ = prepare_live_goal(payload, self.system.node_vocab)
++        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
++            raise LiveStateError(str(error)) from error
++        batch = batch.to(self.system.device)
++        policy = self.system.policy
++        nodes = policy.pointer.backbone.encode_nodes(batch)
++        state = policy.pointer.backbone.readout(nodes, batch)[0]
++        tactic_logps = F.log_softmax(policy.pointer.backbone.classifier(state), dim=-1)
++        ids, vectors, scores = self.system.retrieve_library_pool(goal_first_text(text), k=200)
++        candidates, rejected, seen = [], [], set()
++        strengths = self.system.artifact.inference_config["profiles"]["accepted_local_cues"]["local_type_bonus_strengths"]
++        # Backfill rejected high-ranked tactics, bounded independently of vocabulary size.
++        limit = min(len(tactic_logps), max(top_k, min(64, top_k * 4)))
++        for tactic_id in tactic_logps.topk(limit).indices.tolist():
++            tactic = self.id_to_tactic[tactic_id]
++            try:
++                rule = rule_for(tactic)
++                eligible_local, eligible_library = [], []
++                excluded = []
++                if rule.maximum:
++                    for node in batch.premise_mask.nonzero(as_tuple=False).view(-1).tolist():
++                        if node not in local_nodes:
++                            continue
++                        ref = FlatReference("local", local_nodes[node])
++                        try:
++                            reference_allowed(tactic, ref, payload)
++                            eligible_local.append(node)
++                        except RenderError as error:
++                            excluded.append({"source": "local", "identity": ref.identity, "reason": str(error)})
++                    if not rule.local_only:
++                        for index, identity in enumerate(ids):
++                            name = self.library_names[identity]
++                            if name in self.excluded_library_names or name.startswith("GnnNativeRuntime."):
++                                continue
++                            try:
++                                reference_allowed(tactic, FlatReference("library", name), payload)
++                                eligible_library.append(index)
++                            except RenderError as error:
++                                excluded.append({"source": "library", "identity": name, "reason": str(error)})
++                if excluded:
++                    rejected.append({"tactic": tactic, "reason": "reference_exclusions", "references": excluded})
++                local_ids = torch.tensor(eligible_local, device=nodes.device, dtype=torch.long)
++                pool = SourceCandidates(tuple(eligible_local), nodes.index_select(0, local_ids),
++                    tuple(ids[i] for i in eligible_library), vectors[eligible_library].to(nodes),
++                    scores[eligible_library].to(nodes))
++                signal = local_type_signals(pool, batch.x, self.id_to_node, tactic_name=tactic,
++                    goal_sexp=goal.goal_model_sexp, hyp_sexps=goal.graph_locals())
++                pool = replace(pool, local_type_signal=signal, local_type_bonus=float(strengths.get(tactic, 0)))
++                decoded, argument_score = decode_constructed(policy, state, tactic_id, pool,
++                    counts=range(rule.minimum, min(rule.maximum, policy.pointer.max_args) + 1))
++                refs = tuple(FlatReference("local", local_nodes[identity]) if source is CandidateSource.LOCAL
++                    else FlatReference("library", self.library_names[identity]) for source, identity in decoded)
++                action = construct_action(tactic, refs, payload, max_args=policy.pointer.max_args)
++                score = float(tactic_logps[tactic_id] + argument_score)
++                if not math.isfinite(score) or score > 0:
++                    raise RenderError("nonfinite_action_score")
++                if action.code not in seen:
++                    candidates.append(ConstructedCandidate(action.code, tactic, score, refs, action.fresh_names))
++                    seen.add(action.code)
++            except RenderError as error:
++                rejected.append({"tactic": tactic, "reason": str(error)})
++            if len(candidates) >= top_k:
++                break
++        candidates.sort(key=lambda candidate: candidate.log_probability, reverse=True)
++        return SimpleNamespace(candidates=candidates, rejected=rejected)
++
++
++class LocalApplicationPolicy(ConstructedPolicy):
++    @torch.no_grad()
++    def predict(self, payload, *, top_k=8):
++        from .local_applications import construct
++        prediction = super().predict(payload, top_k=top_k)
++        try:
++            applications, summary = construct(payload)
++        except (RenderError, KeyError, TypeError, IndexError) as error:
++            from .local_applications import LIMITS
++            applications, summary = [], {'eligible': 0, 'generated': 0,
++                'exclusions': [{'reason': str(error)}], 'limits': LIMITS}
++        prediction.reserved = applications[:1]
++        prediction.application_summary = summary
++        if prediction.reserved:
++            summary['displaced'] = [c.to_dict() for c in prediction.candidates[top_k-1:]]
++            prediction.candidates = prediction.candidates[:top_k-1]
++        return prediction
+diff --git a/maths_ai/accepted_gnn/frontier.py b/maths_ai/accepted_gnn/frontier.py
+index e69741435e80d0111a8f613174ea8f6611dd2a79..1515f55f7f337e3f59cffa8aeff3bca286c7b90b 100644
+--- a/maths_ai/accepted_gnn/frontier.py
++++ b/maths_ai/accepted_gnn/frontier.py
+@@ -50,13 +50,14 @@ class Frontier:
+             finally:
+                 self.locked = False
+ 
+-    def save(self, report, queue, sequence, limited, expand, deadline):
++    def save(self, report, queue, sequence, limited, expand, deadline, *, reserved=()):
+         if not self.locked:
+             raise RuntimeError("frontier writer has no ownership")
+         self.generation += 1
+         body = {"format": "frozen-frontier-v1", "binding": self.binding, "deadline": deadline,
+                 "generation": self.generation, "report": report, "sequence": sequence,
+                 "queue": [[cost, seq, parent, candidate.code] for cost, seq, parent, candidate in queue],
++                "reserved": [[cost, seq, parent, candidate.to_dict()] for cost, seq, parent, candidate in reserved],
+                 "limited": limited, "expand": expand}
+         raw = encode({"body": body, "digest": digest(body)})
+         if len(raw) > 64 * 1024 * 1024:
+@@ -91,12 +92,17 @@ def validate_state(saved, fresh):
+     nodes = report["nodes"]
+     if (not nodes or report["tactic_trials"] != len(report["trials"])
+             or charged(report) > fresh["budget"]["tactic_trials"]
+-            or len(nodes) > fresh["budget"]["nodes"] or len(saved["queue"]) != report["frontier_size"]):
++            or len(nodes) > fresh["budget"]["nodes"]
++            or len(saved["queue"]) + len(saved["reserved"]) != report["frontier_size"]):
+         raise ValueError("inconsistent frontier counters")
+     for i, node in enumerate(nodes):
+         if node["id"] != i or (i and not 0 <= node["parent"] < i):
+             raise ValueError("disconnected checkpoint")
+-    for _, seq, parent, code in saved["queue"]:
+-        if not 0 <= parent < len(nodes) or not 0 <= seq < saved["sequence"] or not code:
++    sequences = set()
++    for _, seq, parent, code in saved["queue"] + [
++            [cost, seq, parent, entry["code"]] for cost, seq, parent, entry in saved["reserved"]]:
++        if (not 0 <= parent < len(nodes) or not 0 <= seq < saved["sequence"] or seq in sequences
++                or not isinstance(code, str) or not code):
+             raise ValueError("invalid queued action")
++        sequences.add(seq)
+     return report
+diff --git a/maths_ai/accepted_gnn/local_applications.py b/maths_ai/accepted_gnn/local_applications.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..77794e0d42f93261f4c8ab552883e9cb611aa224
+--- /dev/null
++++ b/maths_ai/accepted_gnn/local_applications.py
+@@ -0,0 +1,134 @@
++"""Bounded first-order local applications; observations supply terms, never code."""
++from dataclasses import dataclass
++from itertools import islice, product
++
++from .constructed_actions import expression
++from .flat_actions import FlatReference, RenderError, resolve_references
++
++PROFILE = 'constructed-local-applications-v1'
++LIMITS = {'premises': 4, 'tuples': 4, 'locals': 64, 'terms': 32, 'expression_nodes': 512}
++
++
++def nodes(expr):
++    pending = [expr]
++    for _ in range(LIMITS['expression_nodes']):
++        if not pending: return
++        item = pending.pop()
++        yield item
++        if isinstance(item, list): pending.extend(reversed(item))
++    if pending: raise RenderError('application_expression_limit')
++
++
++def parse(text):
++    if not isinstance(text, str) or len(text) > 32768: raise RenderError('application_expression_limit')
++    value = expression(text)
++    list(nodes(value))
++    return value
++
++
++def head(expr):
++    return expr[1] if isinstance(expr, list) and expr[:1] == [':app'] else expr
++
++
++def match(pattern, target, values, arity):
++    if isinstance(pattern, str) and pattern.isdecimal() and int(pattern) < arity:
++        index = arity - 1 - int(pattern)
++        if index in values: return values[index] == target
++        values[index] = target
++        return True
++    if not isinstance(pattern, list) or not isinstance(target, list): return pattern == target
++    if len(pattern) != len(target) or not pattern: return pattern == target
++    if pattern[0] in {':c', ':fv', ':lit', ':instance-of'}: return pattern == target
++    if pattern[0] == ':arg':
++        return pattern[:3] == target[:3] and match(pattern[3], target[3], values, arity)
++    if pattern[0] != ':app' or target[0] != ':app': return pattern == target
++    return all(match(a, b, values, arity) for a, b in zip(pattern[1:], target[1:]))
++
++
++@dataclass(frozen=True)
++class Term:
++    kind: str
++    identity: object
++    type: object
++    expr: object
++
++
++@dataclass(frozen=True)
++class Application:
++    code: str
++    premise: int
++    arguments: tuple
++    match_class: str
++    tactic: str = 'simpa'
++
++    def to_dict(self):
++        return {'code': self.code, 'tactic': self.tactic, 'origin': PROFILE,
++            'premise_index': self.premise, 'match_class': self.match_class,
++            'arguments': [{'kind': t.kind, 'identity': t.identity} for t in self.arguments],
++            'priority_kind': 'reserved-local-application; not a neural probability'}
++
++
++def construct(payload):
++    rejected, candidates, eligible = [], [], 0
++    target = parse(payload['target']['modelSexp'])
++    context = payload['vars']
++    if not isinstance(context, list): raise RenderError('application_context_missing')
++    terms = []
++    for local in context[:LIMITS['locals']]:
++        try:
++            ref = FlatReference('local', local['contextIndex'])
++            resolve_references([ref], context)
++
++            if len(terms) < LIMITS['terms'] // 2:
++                terms.append(Term('local', ref.identity, parse(local['type']['modelSexp']), [':fv', 'FV'+str(ref.identity)]))
++        except (RenderError, KeyError, TypeError) as error:
++            rejected.append({'premise_index': local.get('contextIndex'), 'reason': str(error)})
++    for expr in nodes(target):
++        if isinstance(expr, list) and expr[:2] == [':app', [':c', 'OfNat.ofNat']] and len(expr) >= 4:
++            domain, literal = expr[2], expr[3]
++            if (isinstance(domain, list) and domain[:1] == [':arg'] and isinstance(literal, list)
++                    and literal[:1] == [':arg'] and isinstance(literal[3], list) and literal[3][:1] == [':lit']):
++                numeral = literal[3][1]
++                if isinstance(numeral, str) and numeral.isascii() and numeral.isdecimal() and len(numeral) <= 32:
++                    term = Term('numeral', numeral, domain[3], expr)
++                    if term not in terms: terms.append(term)
++        if len(terms) >= LIMITS['terms']: break
++    # Keep target numerals even when a large context precedes them.
++    terms = [t for t in terms if t.kind == 'numeral'] + [t for t in terms if t.kind == 'local']
++    terms = terms[:LIMITS['terms']]
++    for local in context[:LIMITS['locals']]:
++        try:
++            premise = FlatReference('local', local['contextIndex'])
++            name, = resolve_references([premise], context)
++            result, domains = parse(local['type']['modelSexp']), []
++            while isinstance(result, list) and len(result) == 5 and result[:1] == [':forall'] and result[2] == ':explicit' and len(domains) < 2:
++                domain = result[3]
++                if any(isinstance(x, str) and x.isdecimal() for x in nodes(domain)):
++                    raise RenderError('dependent_application_unsupported')
++                domains.append(domain); result = result[4]
++            if not domains or (isinstance(result, list) and result[:1] == [':forall']) or head(result) != head(target): continue
++            pools = [[t for t in terms if t.type == domain] for domain in domains]
++            if any(not pool for pool in pools): continue
++            if eligible >= LIMITS['premises']:
++                rejected.append({'premise_index': premise.identity, 'reason': 'application_premise_limit'}); continue
++            eligible += 1
++            tuples, substitutions = [], {}
++            if match(result, target, substitutions, len(domains)) and len(substitutions) == len(domains):
++                selected = tuple(next((t for t in pool if t.expr == substitutions[i]), None) for i, pool in enumerate(pools))
++                if all(t is not None for t in selected): tuples.append((selected, 'exact-structural'))
++            for args in islice(product(*pools), LIMITS['tuples']):
++                if not any(args == old for old, _ in tuples): tuples.append((args, 'simplification-heuristic'))
++            for args, kind in tuples[:LIMITS['tuples']]:
++                rendered = []
++                for term in args:
++                    if term.kind == 'local':
++                        word, = resolve_references([FlatReference('local', term.identity)], context)
++                    else: word = term.identity
++                    rendered.append('(' + word + ')')
++                candidates.append(Application('simpa using ' + ' '.join([name, *rendered]), premise.identity, args, kind))
++        except (RenderError, KeyError, TypeError, IndexError) as error:
++            rejected.append({'premise_index': local.get('contextIndex'), 'reason': str(error)})
++    candidates.sort(key=lambda c: (c.match_class != 'exact-structural',
++        -sum(t.kind == 'numeral' or t.expr in list(nodes(target)) for t in c.arguments), c.premise,
++        tuple((t.kind, str(t.identity)) for t in c.arguments)))
++    return candidates, {'eligible': eligible, 'generated': len(candidates), 'exclusions': rejected, 'limits': LIMITS}
+diff --git a/maths_ai/accepted_gnn/progress_guard.py b/maths_ai/accepted_gnn/progress_guard.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9027a7bea508d3ea1ddde7acfbdafd6f4716eeda
+--- /dev/null
++++ b/maths_ai/accepted_gnn/progress_guard.py
+@@ -0,0 +1,8 @@
++"""Versioned, single-goal normalizer guard; no pretty-state comparison."""
++GUARD_PROFILE = 'constructed-progress-guard-v1'
++COMBINED_PROFILE = 'constructed-local-progress-v1'
++PROFILES = {GUARD_PROFILE, COMBINED_PROFILE}
++
++
++def executed_code(code, goals, enabled):
++    return 'fail_if_no_progress norm_num' if enabled and len(goals) == 1 and code == 'norm_num' else code
+diff --git a/maths_ai/accepted_gnn/tests/fixtures/functional-equation-observation.json b/maths_ai/accepted_gnn/tests/fixtures/functional-equation-observation.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..10e96504274a9e31765533772def0cdb9e99a6c4
+--- /dev/null
++++ b/maths_ai/accepted_gnn/tests/fixtures/functional-equation-observation.json
+@@ -0,0 +1,42 @@
++{
++  "isConversion": false,
++  "name": "_uniq.15775",
++  "target": {
++    "modelSexp": "(:app (:c Eq) (:arg :implicit-type 0 (:c Real)) (:arg :explicit 1 (:app (:fv FV1) (:arg :explicit 0 (:app (:c OfNat.ofNat) (:arg :implicit-type 0 (:c Real)) (:arg :explicit 1 (:lit 0)) (:arg :instance 2 (:instance-of (:app (:c OfNat) (:arg :explicit 0 (:c Real)) (:arg :explicit 1 (:lit 0))))))))) (:arg :explicit 2 (:app (:c OfNat.ofNat) (:arg :implicit-type 0 (:c Real)) (:arg :explicit 1 (:lit 0)) (:arg :instance 2 (:instance-of (:app (:c OfNat) (:arg :explicit 0 (:c Real)) (:arg :explicit 1 (:lit 0))))))))",
++    "modelSexpVersion": 1,
++    "pp": "atp_h0 0 = 0",
++    "sexp": "((:c Eq) (:c Real) ((:fv _uniq.15762) ((:c OfNat.ofNat) (:c Real) (:lit 0) ((:c Zero.toOfNat0) (:c Real) (:c Real.instZero)))) ((:c OfNat.ofNat) (:c Real) (:lit 0) ((:c Zero.toOfNat0) (:c Real) (:c Real.instZero))))"
++  },
++  "vars": [
++    {
++      "binderRole": ":explicit",
++      "contextIndex": 1,
++      "isInaccessible": false,
++      "isInstance": false,
++      "isLet": false,
++      "name": "_uniq.15762",
++      "type": {
++        "modelSexp": "(:forall _ :explicit (:c Real) (:c Real))",
++        "modelSexpVersion": 1,
++        "pp": "\u211d \u2192 \u211d",
++        "sexp": "(:forall _ (:c Real) (:c Real))"
++      },
++      "userName": "atp_h0"
++    },
++    {
++      "binderRole": ":explicit",
++      "contextIndex": 2,
++      "isInaccessible": false,
++      "isInstance": false,
++      "isLet": false,
++      "name": "_uniq.15774",
++      "type": {
++        "modelSexp": "(:forall x :explicit (:c Real) (:forall y :explicit (:c Real) (:app (:c Eq) (:arg :implicit-type 0 (:c Real)) (:arg :explicit 1 (:app (:fv FV1) (:arg :explicit 0 (:app (:c HAdd.hAdd) (:arg :implicit-type 0 (:c Real)) (:arg :implicit-type 1 (:c Real)) (:arg :implicit-type 2 (:c Real)) (:arg :instance 3 (:instance-of (:app (:c HAdd) (:arg :explicit 0 (:c Real)) (:arg :explicit 1 (:c Real)) (:arg :explicit 2 (:c Real))))) (:arg :explicit 4 (:app (:c HPow.hPow) (:arg :implicit-type 0 (:c Real)) (:arg :implicit-type 1 (:c Nat)) (:arg :implicit-type 2 (:c Real)) (:arg :instance 3 (:instance-of (:app (:c HPow) (:arg :explicit 0 (:c Real)) (:arg :explicit 1 (:c Nat)) (:arg :explicit 2 (:c Real))))) (:arg :explicit 4 1) (:arg :explicit 5 (:app (:c OfNat.ofNat) (:arg :implicit-type 0 (:c Nat)) (:arg :explicit 1 (:lit 2)) (:arg :instance 2 (:instance-of (:app (:c OfNat) (:arg :explicit 0 (:c Nat)) (:arg :explicit 1 (:lit 2))))))))) (:arg :explicit 5 0))))) (:arg :explicit 2 (:app (:c HAdd.hAdd) (:arg :implicit-type 0 (:c Real)) (:arg :implicit-type 1 (:c Real)) (:arg :implicit-type 2 (:c Real)) (:arg :instance 3 (:instance-of (:app (:c HAdd) (:arg :explicit 0 (:c Real)) (:arg :explicit 1 (:c Real)) (:arg :explicit 2 (:c Real))))) (:arg :explicit 4 (:app (:c HPow.hPow) (:arg :implicit-type 0 (:c Real)) (:arg :implicit-type 1 (:c Nat)) (:arg :implicit-type 2 (:c Real)) (:arg :instance 3 (:instance-of (:app (:c HPow) (:arg :explicit 0 (:c Real)) (:arg :explicit 1 (:c Nat)) (:arg :explicit 2 (:c Real))))) (:arg :explicit 4 (:app (:fv FV1) (:arg :explicit 0 1))) (:arg :explicit 5 (:app (:c OfNat.ofNat) (:arg :implicit-type 0 (:c Nat)) (:arg :explicit 1 (:lit 2)) (:arg :instance 2 (:instance-of (:app (:c OfNat) (:arg :explicit 0 (:c Nat)) (:arg :explicit 1 (:lit 2))))))))) (:arg :explicit 5 (:app (:fv FV1) (:arg :explicit 0 0))))))))",
++        "modelSexpVersion": 1,
++        "pp": "\u2200 (x y : \u211d), atp_h0 (x ^ 2 + y) = atp_h0 x ^ 2 + atp_h0 y",
++        "sexp": "(:forall x (:c Real) (:forall y (:c Real) ((:c Eq) (:c Real) ((:fv _uniq.15762) ((:c HAdd.hAdd) (:c Real) (:c Real) (:c Real) ((:c instHAdd) (:c Real) (:c Real.instAdd)) ((:c HPow.hPow) (:c Real) (:c Nat) (:c Real) ((:c instHPow) (:c Real) (:c Nat) ((:c Monoid.toNatPow) (:c Real) (:c Real.instMonoid))) 1 ((:c OfNat.ofNat) (:c Nat) (:lit 2) ((:c instOfNatNat) (:lit 2)))) 0)) ((:c HAdd.hAdd) (:c Real) (:c Real) (:c Real) ((:c instHAdd) (:c Real) (:c Real.instAdd)) ((:c HPow.hPow) (:c Real) (:c Nat) (:c Real) ((:c instHPow) (:c Real) (:c Nat) ((:c Monoid.toNatPow) (:c Real) (:c Real.instMonoid))) ((:fv _uniq.15762) 1) ((:c OfNat.ofNat) (:c Nat) (:lit 2) ((:c instOfNatNat) (:lit 2)))) ((:fv _uniq.15762) 0)))))"
++      },
++      "userName": "atp_h1"
++    }
++  ]
++}
+diff --git a/maths_ai/accepted_gnn/tests/test_compiler_evidence.py b/maths_ai/accepted_gnn/tests/test_compiler_evidence.py
+index 02033ab8dbc34882e66d1d5bd15f5a6c31c867c9..c84adba1d85ed2c076344720b63dad660f687e8d 100644
+--- a/maths_ai/accepted_gnn/tests/test_compiler_evidence.py
++++ b/maths_ai/accepted_gnn/tests/test_compiler_evidence.py
+@@ -1,4 +1,5 @@
+ import asyncio
++import os
+ import hashlib
+ from pathlib import Path
+ import shutil
+@@ -9,7 +10,7 @@ from maths_ai.gnn_inference.atp_lean_gnn.proof_verification import LeanProofVeri
+ 
+ @pytest.mark.skipif(not shutil.which("lake"), reason="requires installed Lean toolchain")
+ def test_universes_and_actual_proof_dependencies():
+-    root = Path(__file__).resolve().parents[3] / "lean_project"
++    root = Path(os.environ.get("MATHS_AI_FROZEN_SOURCE_ROOT", Path(__file__).resolve().parents[3] / "lean_project"))
+     prefix = "theorem bridge : True := trivial\ntheorem unused : True := trivial\n"
+     verifier = LeanProofVerifier(source_root=root, imports=("Init",), prefix=prefix)
+     header = "theorem combined : ∀ {α : Type _} (x : α), True ∧ x = x"
+@@ -24,7 +25,7 @@ def test_universes_and_actual_proof_dependencies():
+ 
+ @pytest.mark.skipif(not shutil.which("lake"), reason="requires installed Lean toolchain")
+ def test_compiler_checks_each_member_of_a_source_prefix():
+-    root = Path(__file__).resolve().parents[3] / "lean_project"
++    root = Path(os.environ.get("MATHS_AI_FROZEN_SOURCE_ROOT", Path(__file__).resolve().parents[3] / "lean_project"))
+     prefix = "theorem bridge : True := trivial\ntheorem second_bridge : 1 = 1 := rfl\n"
+     verifier = LeanProofVerifier(source_root=root, imports=("Init",), prefix=prefix)
+     for command, used in [
+diff --git a/maths_ai/accepted_gnn/tests/test_constructed_actions.py b/maths_ai/accepted_gnn/tests/test_constructed_actions.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..510db2496c2c0e1dacbcc5db0936dfadc9463dc7
+--- /dev/null
++++ b/maths_ai/accepted_gnn/tests/test_constructed_actions.py
+@@ -0,0 +1,221 @@
++"""Construction boundaries, feasible neural decoding and native proof obligations."""
++
++import asyncio
++import os
++import json
++import subprocess
++import tempfile
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from maths_ai.accepted_gnn.constructed_actions import RULES, construct_action, rule_for
++from maths_ai.accepted_gnn.flat_actions import FlatReference, RenderError, render_flat_action
++from maths_ai.accepted_gnn.constructed_policy import decode_constructed
++from maths_ai.gnn_inference.atp_lean_gnn.joint_source_decoder import SourceCandidates
++
++
++def payload(target="(:c True)", locals=()):
++    return {"target": {"modelSexp": target}, "vars": list(locals)}
++
++
++def local(index=0, name="h", type="(:c True)", **fields):
++    return {"contextIndex": index, "userName": name, "name": f"_local{index}",
++            "type": {"modelSexp": type}, **fields}
++
++
++@pytest.mark.parametrize("tactic", ["exact", "apply", "refine", "rw", "cases", "induction", "rcases"])
++def test_required_arguments_cannot_be_omitted(tactic):
++    with pytest.raises(RenderError, match="argument_count"):
++        construct_action(tactic, (), payload())
++
++
++@pytest.mark.parametrize("tactic", ["have", "obtain", "let", "set", "sorry", "admit", "exact?", "foo; sorry"])
++def test_unimplemented_forms_and_placeholders_are_rejected(tactic):
++    with pytest.raises(RenderError, match="unsupported_action_form"):
++        construct_action(tactic, (), payload())
++
++
++def test_frozen_baseline_keeps_its_original_rendering():
++    assert render_flat_action("rintro", (), []) == "rintro"
++    assert render_flat_action("exact", (), []) == "exact"
++
++
++@pytest.mark.parametrize("tactic", ["intro", "intros", "rintro"])
++def test_binders_use_fresh_names_not_selected_input_references(tactic):
++    state = payload("(:forall n :explicit (:c Nat) (:c True))", [local(name="atp_h0")])
++    action = construct_action(tactic, (), state)
++    assert action.code == tactic + " atp_h1"
++    assert action.fresh_names == ("atp_h1",)
++    with pytest.raises(RenderError, match="argument_count"):
++        construct_action(tactic, [FlatReference("local", 0)], state)
++    with pytest.raises(RenderError, match="binder_target"):
++        construct_action(tactic, (), payload())
++
++
++@pytest.mark.parametrize("head", ["And", "Exists"])
++def test_supported_decompositions_are_structured_and_bounded(head):
++    type = f"(:app (:c {head}) (:c True) (:c True))"
++    action = construct_action("rintro", (), payload(f"(:forall h :explicit {type} (:c True))"))
++    assert action.code == "rintro ⟨atp_h0, atp_h1⟩"
++    assert construct_action("rcases", [FlatReference("local", 0)], payload(locals=[local(type=type)])).code == \
++        "rcases «h» with ⟨atp_h0, atp_h1⟩"
++
++
++@pytest.mark.parametrize("context,reference", [
++    ([], FlatReference("local", 0)),
++    ([local(), local(1)], FlatReference("local", 0)),
++    ([local(), local()], FlatReference("local", 0)),
++    ([local(name="h✝", isInaccessible=True)], FlatReference("local", 0)),
++    ([local(name="_")], FlatReference("local", 0)),
++    ([local(index=True)], FlatReference("local", True)),
++    ([], FlatReference("library", "_private.Module.0.proof")),
++])
++def test_missing_ambiguous_inaccessible_or_unrepresentable_names_fail_closed(context, reference):
++    with pytest.raises(RenderError):
++        construct_action("exact", [reference], payload(locals=context))
++
++
++def test_references_are_resolved_from_the_current_observation():
++    ref = FlatReference("local", 0)
++    assert construct_action("exact", [ref], payload(locals=[local(name="hα")])).code == "exact «hα»"
++    assert construct_action("exact", [ref], payload(locals=[local(name="hβ")])).code == "exact «hβ»"
++    with pytest.raises(RenderError):
++        construct_action("cases", [FlatReference("library", "True.intro")], payload())
++    with pytest.raises(RenderError, match="decomposition"):
++        construct_action("rcases", [ref], payload(locals=[local()]))
++
++
++def test_list_forms_preserve_every_selected_reference():
++    refs = [FlatReference("local", 0), FlatReference("library", "Nat.add_zero")]
++    assert construct_action("rw", refs, payload(locals=[local()])).code == \
++        "rw [«h», _root_.«Nat».«add_zero»]"
++    with pytest.raises(RenderError):
++        construct_action("rfl", refs, payload(locals=[local()]))
++    with pytest.raises(RenderError):
++        construct_action("rw", refs * 2, payload(locals=[local()]))
++
++
++def test_feasible_count_selection_uses_original_neural_probability(monkeypatch):
++    import maths_ai.accepted_gnn.constructed_policy as module
++    hidden = torch.zeros(1, 2)
++    logits = torch.tensor([10., 3., 1., 0.])
++    monkeypatch.setattr(module, "initial_decoder_state", lambda *a: hidden)
++    monkeypatch.setattr(module, "argument_count_logits", lambda *a: logits)
++    monkeypatch.setattr(module, "source_logits", lambda *a, **k: (
++        torch.tensor([0., -torch.inf]), torch.tensor([0.]), torch.empty(0), None))
++    policy = SimpleNamespace(pointer=SimpleNamespace(argument_selector=SimpleNamespace(gru=lambda a,b:b)))
++    pool = SourceCandidates((7,), torch.ones(1, 2), (), torch.empty(0, 2), torch.empty(0))
++    refs, score = decode_constructed(policy, hidden, 0, pool, counts=range(1, 4))
++    assert refs[0][1] == 7 and len(refs) == 1
++    assert float(score) == pytest.approx(float(torch.log_softmax(logits, 0)[1]))
++    empty = SourceCandidates((), torch.empty(0, 2), (), torch.empty(0, 2), torch.empty(0))
++    with pytest.raises(RenderError, match="no_feasible"):
++        decode_constructed(policy, hidden, 0, empty, counts=range(1, 4))
++    assert decode_constructed(policy, hidden, 0, empty, counts=[0])[0] == []
++
++
++def test_only_explicit_provider_profiles_are_accepted():
++    from maths_ai.formal.frozen_backend import FrozenFormalBackend, CONSTRUCTED_PROFILE
++    backend = FrozenFormalBackend(SimpleNamespace(supervisor=SimpleNamespace(provenance={"bundle_sha256": "bundle"})))
++    deployment = SimpleNamespace(model={"bundle_sha256": "bundle"})
++    for name in ("frozen-best-first", CONSTRUCTED_PROFILE):
++        backend.validate_deployment(deployment, SimpleNamespace(name=name, backend_settings={"top_k": 8}))
++    for name, settings in (("unknown", {}), (CONSTRUCTED_PROFILE, {"constructor": "arbitrary"}),
++                           (CONSTRUCTED_PROFILE, {"top_k": True})):
++        with pytest.raises(ValueError):
++            backend.validate_deployment(deployment, SimpleNamespace(name=name, backend_settings=settings))
++
++
++@pytest.fixture
++def native_assets():
++    pantograph = os.environ.get("MATHS_AI_FROZEN_PANTOGRAPH")
++    if not pantograph:
++        if os.environ.get("MATHS_AI_CONSTRUCTION_REQUIRED") == "1":
++            pytest.fail("pinned native construction assets required")
++        pytest.skip("set MATHS_AI_FROZEN_PANTOGRAPH for native construction acceptance")
++    return Path(os.environ.get("MATHS_AI_FROZEN_SOURCE_ROOT", pantograph)), Path(pantograph)
++
++
++def test_native_rejected_commands_never_reach_trial_execution(native_assets):
++    from maths_ai.accepted_gnn.best_first import search_gnn
++    from maths_ai.gnn_inference.atp_lean_gnn.native_session import LiveLeanSession
++    source, pantograph = native_assets
++    class RejectingPolicy:
++        def predict(self, observation, **kwargs):
++            rejected = []
++            for tactic in ("exact", "apply", "rw", "have"):
++                try:
++                    construct_action(tactic, (), observation)
++                except RenderError as error:
++                    rejected.append({"tactic": tactic, "reason": str(error)})
++            return SimpleNamespace(candidates=[], rejected=rejected)
++    async def scenario():
++        imports = os.environ.get("MATHS_AI_FROZEN_IMPORTS", "Mathlib").split(",")
++        async with LiveLeanSession(source_root=source, pantograph_root=pantograph, imports=imports) as session:
++            async def forbidden(*args):
++                pytest.fail("malformed proposal reached Lean trial execution")
++            session.step = forbidden
++            report = await search_gnn(RejectingPolicy(), session, "theorem ConstructorReject : True", None)
++            assert report["tactic_trials"] == 0 and report["trials"] == []
++            assert len(report["expansions"][0]["rejected"]) == 4
++    asyncio.run(scenario())
++
++
++def test_every_supported_action_shape_parses_in_the_pinned_environment(native_assets):
++    from maths_ai.gnn_inference.atp_lean_gnn.native_session import lean_environment
++    source, pantograph = native_assets
++    lean, env = lean_environment(str(source), str(pantograph))
++    observation = payload("(:forall h :explicit (:app (:c And) (:c True) (:c True)) (:c True))",
++        [local(type="(:app (:c And) (:c True) (:c True))")])
++    commands = [construct_action(tactic, [FlatReference("local", 0)] * count, observation).code
++        for tactic, rule in RULES.items() for count in range(rule.minimum, rule.maximum + 1)]
++    body = ('import Mathlib\nopen Lean Elab\nrun_elab do\n  let commands : Array String := #['
++        + ', '.join(json.dumps(command, ensure_ascii=False) for command in commands)
++        + ']\n  for command in commands do\n'
++        + '    match Parser.runParserCategory (← getEnv) `tactic command with\n'
++        + '    | .ok _ => pure ()\n'
++        + '    | .error error => logError m!"{command}: {error}"\n')
++    with tempfile.TemporaryDirectory(prefix="constructed-grammar-") as directory:
++        path = Path(directory) / "Grammar.lean"
++        path.write_text(body)
++        result = subprocess.run([lean, str(path)], env=env, capture_output=True, text=True, timeout=45)
++        assert result.returncode == 0, result.stdout + result.stderr
++
++
++@pytest.mark.parametrize("header,steps", [
++    ("theorem ConstructorTrue : True", [("trivial", ())]),
++    ("theorem ConstructorForall : ∀ n : Nat, n = n", [("intro", ()), ("rfl", ())]),
++    ("theorem ConstructorArrow (P : Prop) : P → P", [("rintro", ()), ("assumption", ())]),
++    ("theorem ConstructorConjunction (P Q : Prop) : P ∧ Q → Q ∧ P",
++        [("rintro", ()), ("constructor", ()), ("assumption", ()), ("assumption", ())]),
++    ("theorem ConstructorCases (P Q : Prop) (h : P ∧ Q) : Q ∧ P",
++        [("rcases", ("h",)), ("constructor", ()), ("assumption", ()), ("assumption", ())]),
++    ("theorem ConstructorExists : (∃ n : Nat, n = n) → True", [("rintro", ()), ("trivial", ())]),
++])
++def test_native_constructed_actions_and_independent_replay(native_assets, header, steps):
++    from maths_ai.gnn_inference.atp_lean_gnn.native_session import LiveLeanSession
++    from maths_ai.gnn_inference.atp_lean_gnn.proof_verification import LeanProofVerifier
++    source, pantograph = native_assets
++    imports = os.environ.get("MATHS_AI_FROZEN_IMPORTS", "Mathlib").split(",")
++    async def scenario():
++        commands, counts = [], []
++        async with LiveLeanSession(source_root=source, pantograph_root=pantograph, imports=imports) as session:
++            state = await session.start_declaration(header)
++            for tactic, references in steps:
++                # Test declarations identify their selected hypothesis by name;
++                # the constructor receives the actual serialized context identity.
++                references = tuple(FlatReference("local", next(v["contextIndex"] for v in state.goals[0]["vars"]
++                    if v["userName"] == ref)) if isinstance(ref, str) else ref for ref in references)
++                action = construct_action(tactic, references, state.goals[0])
++                commands.append(action.code)
++                state = await session.step(state, action.code)
++                counts.append(len(state.goals))
++            assert state.closed
++            if "Conjunction" in header or "Cases" in header:
++                assert 2 in counts and counts[-2:] == [1, 0]
++        verdict = await LeanProofVerifier(source_root=source, imports=imports).verify(header, commands, timeout=30)
++        assert verdict["status"] == "passed", verdict
++    asyncio.run(scenario())
+diff --git a/maths_ai/accepted_gnn/tests/test_local_applications.py b/maths_ai/accepted_gnn/tests/test_local_applications.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..39bcad1424ece998d067332747b31b1a68b271ca
+--- /dev/null
++++ b/maths_ai/accepted_gnn/tests/test_local_applications.py
+@@ -0,0 +1,113 @@
++import asyncio
++from types import SimpleNamespace
++import pytest
++
++from maths_ai.accepted_gnn.local_applications import construct
++from maths_ai.accepted_gnn.best_first import search_gnn, GnnSearchBudget
++
++
++def local(i, name, type):
++    return {'contextIndex': i, 'name': 'local'+str(i), 'userName': name, 'type': {'modelSexp': type}}
++
++
++def numeral(n):
++    return f'(:app (:c OfNat.ofNat) (:arg :implicit-type 0 (:c Nat)) (:arg :explicit 1 (:lit {n})))'
++
++
++def goal(a, b):
++    return {'target': {'modelSexp': f'(:app (:fv FV1) (:arg :explicit 0 {a}) (:arg :explicit 1 {b}))'},
++        'vars': [local(1, 'P', '(:c Prop)'), local(2, 'x', '(:c Nat)'),
++            local(3, 'h', '(:forall i :explicit (:c Nat) (:forall j :explicit (:c Nat) (:app (:fv FV1) (:arg :explicit 0 1) (:arg :explicit 1 0))))')]}
++
++
++@pytest.mark.parametrize('a,b,expected', [(numeral(2),numeral(3),('2','3')),
++    (numeral(3),numeral(2),('3','2')), ('(:fv FV2)','(:fv FV2)',('2','2'))])
++def test_ordered_substitution_precedes_enumeration(a, b, expected):
++    actions, report = construct(goal(a,b))
++    assert actions[0].match_class == 'exact-structural'
++    assert tuple(str(t.identity) for t in actions[0].arguments) == expected
++    assert report['generated'] <= 16
++
++
++def test_alpha_renaming_irrelevant_local_and_wrong_types():
++    state = goal(numeral(2),numeral(3))
++    state['vars'].insert(0, local(9,'irrelevant','(:forall z :explicit (:c Nat) (:c True))'))
++    state['vars'][-1]['userName']='renamed h'
++    actions,_=construct(state)
++    assert actions[0].code == 'simpa using «renamed h» (2) (3)'
++    state['vars'][-1]['type']['modelSexp']=state['vars'][-1]['type']['modelSexp'].replace('(:c Nat)','(:c Real)')
++    assert construct(state)[0] == []
++
++
++def test_reserved_application_executes_before_competing_neural_actions():
++    state=goal(numeral(2),numeral(3)); application=construct(state)[0][0]
++    normal=SimpleNamespace(code='fail', tactic='fail',log_probability=0.,to_dict=lambda:{'code':'fail'})
++    class Policy:
++        def predict(self, payload, **kw):
++            return SimpleNamespace(candidates=[normal], rejected=[], reserved=[application], application_summary={})
++    class Session:
++        timeout=1
++        async def start_declaration(self, header): return SimpleNamespace(state_id='root',goals=[state],closed=False)
++        async def step(self, parent, code):
++            assert code == application.code
++            return SimpleNamespace(state_id='closed',goals=[],closed=True)
++    class Verifier:
++        async def verify(self, header, path, **kw): return {'status':'passed'}
++    report=asyncio.run(search_gnn(Policy(),Session(),'theorem Probe : True',Verifier(),
++        budget=GnnSearchBudget(tactic_trials=1,model_calls=1)))
++    assert report['proof_verified'] and report['tactic_trials']==1
++    assert report['trials'][0]['construction']['origin']=='constructed-local-applications-v1'
++
++
++def test_functional_equation_constructs_from_retained_observation_without_proof_input():
++    import json
++    from pathlib import Path
++    observation=json.loads((Path(__file__).parent/'fixtures/functional-equation-observation.json').read_text())
++    actions, summary=construct(observation)
++    assert actions[0].code == 'simpa using «atp_h1» (0) (0)'
++    assert summary['eligible'] >= 1
++
++
++def test_local_extension_limit_does_not_abort_base_neural_proposals(monkeypatch):
++    from maths_ai.accepted_gnn.constructed_policy import LocalApplicationPolicy,ConstructedPolicy
++    prediction=SimpleNamespace(candidates=[],rejected=[])
++    monkeypatch.setattr(ConstructedPolicy,'predict',lambda *a,**kw:prediction)
++    policy=object.__new__(LocalApplicationPolicy)
++    result=policy.predict({'target':{'modelSexp':'x'*32769},'vars':[]})
++    assert result.reserved==[] and result.application_summary['exclusions']
++
++
++def test_recover_reserved_application_before_neural_queue(tmp_path):
++    from maths_ai.accepted_gnn.frontier import Frontier
++    from maths_ai.gnn_inference.atp_lean_gnn.native_session import TacticFailure
++
++    state = goal(numeral(2), numeral(3))
++    application = construct(state)[0][0]
++    class Policy:
++        def predict(self, payload, **kw):
++            normal = [SimpleNamespace(code=code, tactic="test", log_probability=0.,
++                                      to_dict=lambda code=code: {"code": code})
++                      for code in (application.code, "last")]
++            return SimpleNamespace(candidates=normal, rejected=[], reserved=[application], application_summary={})
++
++    steps = []
++    class Session:
++        timeout = 1
++        async def start_declaration(self, header):
++            return SimpleNamespace(state_id="root", goals=[state], closed=False)
++        async def step(self, parent, code):
++            steps.append(code)
++            raise TacticFailure("expected refusal")
++
++    path = tmp_path / "frontier.json"
++    args = Policy(), Session(), "theorem Probe : True", None
++    def interrupt(report):
++        if report["frontier_size"] == 3:
++            raise SystemExit("checkpoint")
++    with Frontier(path, {}).own() as writer, pytest.raises(SystemExit):
++        asyncio.run(search_gnn(*args, recovery=writer, checkpoint=interrupt))
++    with Frontier(path, {}, restore=True).own() as reader:
++        report = asyncio.run(search_gnn(*args, recovery=reader))
++    assert steps == [application.code, "last"]
++    assert report["trials"][0]["construction"]["origin"] == "constructed-local-applications-v1"
++    assert report["restorations"] == 1 and report["tactic_trials"] == 2
+diff --git a/maths_ai/accepted_gnn/tests/test_progress_guard.py b/maths_ai/accepted_gnn/tests/test_progress_guard.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..0874dd633f3fbd4110b7094d22a66b23ee0e0f45
+--- /dev/null
++++ b/maths_ai/accepted_gnn/tests/test_progress_guard.py
+@@ -0,0 +1,35 @@
++import asyncio
++from types import SimpleNamespace
++import pytest
++from maths_ai.accepted_gnn.progress_guard import executed_code
++from maths_ai.accepted_gnn.best_first import search_gnn,GnnSearchBudget
++from maths_ai.gnn_inference.atp_lean_gnn.native_session import LiveLeanSession,NoProgress,TacticFailure
++
++
++def test_guard_requires_exact_normalizer_and_single_goal():
++    assert executed_code('norm_num',[{}],True)=='fail_if_no_progress norm_num'
++    for code,goals,on in [('norm_num',[{},{}],True),('norm_num',[],True),('simp',[{}],True),('norm_num',[{}],False)]:
++        assert executed_code(code,goals,on)==code
++    with pytest.raises(NoProgress):LiveLeanSession._snapshot({'status':'no_progress','guard':'single-goal-norm-num-v1'})
++    with pytest.raises(TacticFailure) as error:LiveLeanSession._snapshot({'status':'lean_error','error':'no progress made'})
++    assert type(error.value) is TacticFailure
++
++
++def test_noop_charged_once_without_expansion_and_alternative_closes():
++    candidates=[SimpleNamespace(code=c,tactic=c,log_probability=-i,to_dict=lambda c=c:{'code':c}) for i,c in enumerate(['norm_num','assumption'])]
++    class Policy:
++        def predict(self,*a,**kw):return SimpleNamespace(candidates=candidates,rejected=[])
++    class Session:
++        timeout=1
++        def executed_code(self,parent,code):return executed_code(code,parent.goals,True)
++        async def start_declaration(self,header):return SimpleNamespace(state_id=0,goals=[{}],closed=False)
++        async def step(self,parent,code):
++            if code=='norm_num':raise NoProgress('native verdict')
++            return SimpleNamespace(state_id=1,goals=[],closed=True)
++    class Verifier:
++        async def verify(self,header,path,**kwargs):return {'status':'passed'}
++    report=asyncio.run(search_gnn(Policy(),Session(),'theorem Probe : True',Verifier(),budget=GnnSearchBudget()))
++    assert report['validated_noops']==1 and report['tactic_trials']==2
++    assert report['model_calls']==1 and len(report['nodes'])==2
++    assert report['trials'][0]['executed_code']=='fail_if_no_progress norm_num'
++    assert report['proof_verified']
+diff --git a/maths_ai/formal/frozen_backend.py b/maths_ai/formal/frozen_backend.py
+index c014627548420c93eff43727512062d933bd620e..97285ceabcd29dee5cdb3b5093ee6c910f812b16 100644
+--- a/maths_ai/formal/frozen_backend.py
++++ b/maths_ai/formal/frozen_backend.py
+@@ -3,6 +3,8 @@
+ from .backends import AttemptOutcome, BackendFailure, MctsFormalBackend, VerifyOutcome
+ from .admission import AdmissionRejected
+ PROFILE = "frozen-best-first"
++LOCAL_PROFILE = 'constructed-local-applications-v1'
++CONSTRUCTED_PROFILE = "constructed-best-first-v1"
+ 
+ 
+ class FrozenFormalBackend(MctsFormalBackend):
+@@ -11,8 +13,8 @@ class FrozenFormalBackend(MctsFormalBackend):
+     supports_universes = False
+ 
+     def validate_deployment(self, deployment, profile):
+-        if profile.name != PROFILE or set(profile.backend_settings) - {"model_calls", "max_nodes", "max_depth", "top_k"}:
+-            raise ValueError("frozen runtime requires its explicit frozen-best-first profile")
++        if profile.name not in {PROFILE, CONSTRUCTED_PROFILE, LOCAL_PROFILE, 'constructed-progress-guard-v1', 'constructed-local-progress-v1'} or set(profile.backend_settings) - {"model_calls", "max_nodes", "max_depth", "top_k"}:
++            raise ValueError("frozen runtime requires an explicit supported construction profile")
+         for key, value in profile.backend_settings.items():
+             if type(value) is not int or value < 1:
+                 raise ValueError(f"frozen profile {key} must be positive")
+@@ -23,6 +25,7 @@ class FrozenFormalBackend(MctsFormalBackend):
+     async def run(self, task, *, profile, selection, max_steps, timeout_s):
+         try:
+             view = await self._run("prove", {"manifest": task.manifest, "settings": dict(profile.backend_settings),
++                                           "action_profile": profile.name,
+                                            "max_steps": max_steps, "frontier": task.frontier}, timeout_s)
+         except AdmissionRejected as exc:
+             reason = "environment-mismatch" if exc.category.startswith("environment:") else "invalid-input"
+diff --git a/maths_ai/formal/frozen_runtime.py b/maths_ai/formal/frozen_runtime.py
+index a687da29a7e47983a3eaae0a22c38e90efa0dd17..781f8d74a71356b3b12a4529fce1e6beb4c567d8 100644
+--- a/maths_ai/formal/frozen_runtime.py
++++ b/maths_ai/formal/frozen_runtime.py
+@@ -14,6 +14,8 @@ import time
+ 
+ from maths_ai.accepted_gnn.best_first import GnnSearchBudget, search_gnn
+ from maths_ai.accepted_gnn.flat_policy import LiveJointPolicy
++from maths_ai.accepted_gnn.constructed_policy import ConstructedPolicy, LocalApplicationPolicy
++from maths_ai.accepted_gnn.constructed_actions import VERSION as CONSTRUCTED_PROFILE
+ from maths_ai.gnn_inference.atp_lean_gnn.native_session import (
+     LiveLeanSession, LiveStateError, environment_binding, lean_environment,
+ )
+@@ -87,7 +89,8 @@ class FrozenRuntime:
+             cwd=self.paths["source_root"], timeout=60)
+         root = Path(__file__).resolve().parents[1]
+         modules = [root / "accepted_gnn" / (name + ".py") for name in
+-                   ("flat_policy", "flat_actions", "best_first", "frontier", "live_state")]
++                   ("flat_policy", "flat_actions", "best_first", "frontier", "live_state",
++                    "constructed_actions", "constructed_policy", "local_applications", "progress_guard")]
+         modules += [root / "formal" / (name + ".py") for name in
+                     ("frozen_runtime", "frozen_backend", "lean_imports", "source_units", "source_elaboration", "admission")]
+         modules += [root / "gnn_inference/atp_lean_gnn" / (name + ".py") for name in
+@@ -176,12 +179,18 @@ class FrozenRuntime:
+ 
+     async def prove(self, payload):
+         self.check_environment()
++        action_profile = payload.get("action_profile", PROFILE)
++        if action_profile not in {PROFILE, CONSTRUCTED_PROFILE, 'constructed-local-applications-v1', 'constructed-progress-guard-v1', 'constructed-local-progress-v1'}:
++            raise ValueError("unsupported action construction profile")
++        policy = self.policy if action_profile == PROFILE else ConstructedPolicy(self.policy.system)
++        if action_profile in {'constructed-local-applications-v1', 'constructed-local-progress-v1'}: policy = LocalApplicationPolicy(self.policy.system)
+         manifest = payload["manifest"]
+         target, actions = self.target(manifest)
+         allowance = TacticAllowance(payload["max_steps"])
+         deadline = time.monotonic() + payload["timeout_s"]
+         verifier = LeanProofVerifier(source_root=self.paths["source_root"], imports=self.imports, prefix=target["prefix"])
+         async with self.session(prefix=target["prefix"]) as session:
++            session.progress_guard = action_profile in {"constructed-progress-guard-v1", "constructed-local-progress-v1"}
+             try:
+                 root = await session.start_declaration(target["header"])
+             except LiveStateError as exc:
+@@ -216,17 +225,18 @@ class FrozenRuntime:
+             if spec and (actions or manifest["kind"] != "source"):
+                 raise ValueError("frontier recovery requires original source input")
+             with (Frontier(**spec).own() if spec else nullcontext()) as recovery:
+-                report = await search_gnn(self.policy.excluding({target["declaration"]}), session, target["header"], CandidateVerifier(),
++                report = await search_gnn(policy.excluding({target["declaration"]}), session, target["header"], CandidateVerifier(),
+                     budget=GnnSearchBudget(model_calls=settings.get("model_calls", 32), tactic_trials=max(1, allowance.remaining),
+                         nodes=settings.get("max_nodes", 64), depth=settings.get("max_depth", 16), top_k=settings.get("top_k", 8),
+                         seconds=remaining, verification_seconds=remaining), recovery=recovery)
++            report["action_profile"] = action_profile
+         solved = report["status"] == "solved" and report["proof_verified"]
+         termination = {"solved": "certified", "trial_budget": "step-budget", "node_budget": "node-budget",
+                        "time_budget": "deadline", "native_timeout": "deadline", "input_error": "invalid-input",
+                        "runtime_error": "crash", "model_call_budget": "simulation-budget",
+                        "depth_budget": "node-budget", "frontier_exhausted": "frontier-exhausted"}[report["status"]]
+         result = {"termination": termination, "certified": solved, "steps_used": charged(report) if spec else allowance.issued,
+-                  "details": {"profile": PROFILE, "report": report}}
++                  "details": {"profile": action_profile, "report": report}}
+         if report.get("uncertain_issue"):
+             result["steps_used"] = None  # Settlement charges the full reservation as inexact.
+         if solved:
+diff --git a/maths_ai/formal/tests/test_constructed_native.py b/maths_ai/formal/tests/test_constructed_native.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..36c75af18c65346d47313529bab253fd00bf51e7
+--- /dev/null
++++ b/maths_ai/formal/tests/test_constructed_native.py
+@@ -0,0 +1,47 @@
++"""Actual neural proposal construction, HTTP admission and independent replay."""
++
++import pytest
++
++from maths_ai.accepted_gnn.constructed_actions import VERSION
++from maths_ai.formal.tests.test_frozen_native import native, request, wait, replay
++
++
++@pytest.mark.parametrize("native", [VERSION], indirect=True)
++@pytest.mark.parametrize("goal", ["True", "∀ n : Nat, n = n", "∀ P : Prop, P → P ∧ P"])
++def test_constructed_profile_trained_search_and_replay(native, goal):
++    client, env, _ = native
++    response = client.post("/formal-search/start", json=request(env, input={
++        "kind": "goal", "goal_text": goal, "hypotheses": [], "universe_levels": []}))
++    assert response.status_code == 202, response.text
++    result = wait(client, "native/fr-1")
++    assert result["resolved"]["profile"] == VERSION
++    assert result["disposition"] == "proved-pending-replay", result
++    verdict = replay(client, result)
++    assert verdict.status_code == 200, verdict.text
++    assert verdict.json()["status"] == "verified", verdict.text
++
++
++@pytest.mark.parametrize("native", [VERSION], indirect=True)
++def test_constructed_profile_never_certifies_false(native):
++    client, env, _ = native
++    response = client.post("/formal-search/start", json=request(env, input={
++        "kind": "goal", "goal_text": "False", "hypotheses": [], "universe_levels": []}))
++    assert response.status_code == 202, response.text
++    result = wait(client, "native/fr-1")
++    assert result["disposition"] != "proved-pending-replay", result
++    assert result["result"].get("certificate") is None
++
++
++@pytest.mark.parametrize('native', ['constructed-local-applications-v1'], indirect=True)
++def test_automatic_functional_child_and_independent_replay(native):
++    import os
++    if 'Mathlib' not in os.environ.get('MATHS_AI_FROZEN_IMPORTS','Init').split(','):
++        pytest.skip('pinned Mathlib imports required')
++    client, env, _ = native
++    goal='∀ (f : Real → Real), (∀ x y : Real, f (x ^ 2 + y) = (f x) ^ 2 + f y) → f 0 = 0'
++    response=client.post('/formal-search/start',json=request(env,input={
++        'kind':'goal','goal_text':goal,'hypotheses':[],'universe_levels':[]}))
++    assert response.status_code == 202,response.text
++    result=wait(client,'native/fr-1')
++    assert result['disposition']=='proved-pending-replay',result
++    assert replay(client,result).json()['status']=='verified'
+diff --git a/maths_ai/formal/tests/test_frozen_native.py b/maths_ai/formal/tests/test_frozen_native.py
+index ba7e3dabec50c42e0c4d22c9aebffaa3a1842788..25c25eb3e2dd71a4376eec0182727bd620c8ecd0 100644
+--- a/maths_ai/formal/tests/test_frozen_native.py
++++ b/maths_ai/formal/tests/test_frozen_native.py
+@@ -42,7 +42,7 @@ def test_absolute_source_locator_ignores_surrounding_namespace():
+ 
+ 
+ @pytest.fixture
+-def native(tmp_path):
++def native(tmp_path, request):
+     bundle, pantograph = os.environ.get("MATHS_AI_GNN_BUNDLE"), os.environ.get("MATHS_AI_FROZEN_PANTOGRAPH")
+     if not bundle or not pantograph:
+         pytest.skip("set MATHS_AI_GNN_BUNDLE and MATHS_AI_FROZEN_PANTOGRAPH for trained native acceptance")
+@@ -60,9 +60,10 @@ def native(tmp_path):
+         service = ProvingService(ServiceConfig.from_json(path), path, backend=FROZEN_BACKEND)
+         await service.start()
+         return service
+-    registry = {"format": "maths-ai-formal-deployments-v1", "default": {"deployment_id": "frozen", "profile": "frozen-best-first"},
++    profile = getattr(request, "param", "frozen-best-first")
++    registry = {"format": "maths-ai-formal-deployments-v1", "default": {"deployment_id": "frozen", "profile": profile},
+         "deployments": {"frozen": {"backend": "accepted-gnn", "environment_id": "init-4.10-rc1", "inputs": ["goal", "source"],
+-            "profiles": {"frozen-best-first": {"max_steps": 48, "wall_clock_ms": 30000,
++            "profiles": {profile: {"max_steps": 48, "wall_clock_ms": 30000,
+                 "backend_settings": {"model_calls": 12, "max_nodes": 32, "max_depth": 8, "top_k": 8}}},
+             "model": {"bundle_sha256": "ebc7620282838e7a0d26250ddbf159ec02c859700c17217d9a43db3ef4145107"},
+             "verification": {"max_steps": 64, "wall_clock_ms": 15000}}}}
+@@ -149,6 +150,11 @@ def test_native_cancel_settles_and_worker_can_prove_again(native):
+     assert stopped.status_code == 202
+     final = wait(client, "native/fr-1")
+     assert final["disposition"] == "cancelled", final
++    # Cancellation settles the run before a killed worker finishes reloading.
++    deadline = time.monotonic() + 120
++    while not client.get("/formal-capabilities").json()["deployments"]["frozen"]["available"]:
++        assert time.monotonic() < deadline, client.get("/ready").text
++        time.sleep(.1)
+     assert client.post("/formal-search/start", json=request(env, run=2)).status_code == 202
+     following = wait(client, "native/fr-2")
+     assert following["disposition"] == "proved-pending-replay", following
+diff --git a/maths_ai/formal/tests/test_progress_guard_native.py b/maths_ai/formal/tests/test_progress_guard_native.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea45afeba26529aaf6975f9f91e27d0800d27f84
+--- /dev/null
++++ b/maths_ai/formal/tests/test_progress_guard_native.py
+@@ -0,0 +1,50 @@
++"""Pinned Lean goal observations for the opt-in normalizer guard."""
++import asyncio
++import os
++import pytest
++from maths_ai.gnn_inference.atp_lean_gnn.native_session import LiveLeanSession, NoProgress, TacticFailure
++
++
++@pytest.mark.parametrize('header,commands',[
++    ('theorem GuardProbe : ∀ P : Prop, P', ['intro P','norm_num']),
++    ('theorem GuardProbe : (2 : Nat) + 3 = 5', ['norm_num']),
++    ('theorem GuardProbe : ∀ (a : Nat), a = a ∧ a = a', ['intro a','constructor','norm_num']),
++])
++def test_native_guard_observations(header, commands):
++    source,panto=os.environ.get('MATHS_AI_FROZEN_SOURCE_ROOT'),os.environ.get('MATHS_AI_FROZEN_PANTOGRAPH')
++    if not source or not panto:pytest.skip('pinned native roots required')
++    async def run():
++        async with LiveLeanSession(source_root=source,pantograph_root=panto) as session:
++            session.progress_guard=True;state=await session.start_declaration(header)
++            for code in commands:
++                before=state
++                try:state=await session.step(state,code)
++                except NoProgress:
++                    assert code=='norm_num' and len(before.goals)==1
++                    return
++                if len(before.goals)>1 and code=='norm_num':
++                    assert session.executed_code(before,code)==code
++                if code=='constructor':assert len(state.goals)==2
++            if '+ 3' in header:assert state.closed
++    asyncio.run(run())
++
++
++def test_shared_metavariable_failure_is_never_reported_as_no_progress():
++    source,panto=os.environ.get('MATHS_AI_FROZEN_SOURCE_ROOT'),os.environ.get('MATHS_AI_FROZEN_PANTOGRAPH')
++    if not source or not panto:pytest.skip('pinned native roots required')
++    async def run(enabled):
++        async with LiveLeanSession(source_root=source,pantograph_root=panto) as session:
++            session.progress_guard=enabled
++            state=await session.start_declaration('theorem SharedProbe : ∀ (a : Nat), ∃ b : Nat, b = a')
++            state=await session.step(state,'intro a')
++            try:
++                result=await session.step(state,'refine ⟨_, ?_⟩')
++            except NoProgress:
++                pytest.fail('a non-normalizer / missing observation cannot establish a no-op')
++            except TacticFailure as error:
++                # This pinned serializer cannot expose this metavariable shape.
++                # It remains a dead edge with diagnostics under both profiles.
++                assert str(error)
++                return ('lean_error',str(error))
++            return ('goals',tuple(g['name'] for g in result.goals))
++    assert asyncio.run(run(False))==asyncio.run(run(True))
+diff --git a/maths_ai/gnn_inference/atp_lean_gnn/native_session.py b/maths_ai/gnn_inference/atp_lean_gnn/native_session.py
+index 95c3ec18f430280760dabc9e303eac8751fc8e4b..2b72cbf6fa5ca0d5dc60e5097a9455c9fd17cab2 100644
+--- a/maths_ai/gnn_inference/atp_lean_gnn/native_session.py
++++ b/maths_ai/gnn_inference/atp_lean_gnn/native_session.py
+@@ -61,6 +61,11 @@ class TacticFailure(RuntimeError):
+     pass
+ 
+ 
++class NoProgress(TacticFailure):
++    """A successful tactic followed by the native reducible progress check."""
++    pass
++
++
+ @dataclass(frozen=True)
+ class NativeSnapshot:
+     state_id: int
+@@ -110,6 +115,8 @@ class LiveLeanSession:
+ 
+     @staticmethod
+     def _snapshot(response):
++        if response.get("status") == "no_progress" and response.get("guard") == "single-goal-norm-num-v1":
++            raise NoProgress("validated single-goal norm_num no-op")
+         if response.get("status") == "lean_error":
+             raise TacticFailure(response.get("error", "native tactic failure"))
+         state, goals = response.get("state"), response.get("goals")
+@@ -154,10 +161,14 @@ class LiveLeanSession:
+             await self.close()
+             raise
+ 
++    def executed_code(self, parent, tactic):
++        from maths_ai.accepted_gnn.progress_guard import executed_code
++        return executed_code(tactic, parent.goals, getattr(self, "progress_guard", False))
++
+     async def step(self, parent, tactic):
+         if parent.closed or self.proc is None:
+             raise LiveStateError("cannot step closed/uninitialized state")
+-        request = json.dumps({"command": "step", "state": parent.state_id, "tactic": tactic}, ensure_ascii=False)
++        request = json.dumps({"command": "step", "state": parent.state_id, "tactic": tactic, "progress_guard": self.executed_code(parent, tactic) != tactic}, ensure_ascii=False)
+         self.proc.stdin.write((request + "\n").encode())
+         await self.proc.stdin.drain()
+         try:
+diff --git a/maths_ai/gnn_inference/lean/GnnSearch.lean b/maths_ai/gnn_inference/lean/GnnSearch.lean
+index ce3377e8454f8f69eb3edcb8a0bfb0c4b51495f9..95161278d6d870a7e9499159e38eaa0e2f6ceb8b 100644
+--- a/maths_ai/gnn_inference/lean/GnnSearch.lean
++++ b/maths_ai/gnn_inference/lean/GnnSearch.lean
+@@ -28,6 +28,31 @@ def parseBlock (text : String) : TacticM Syntax := do
+   | .ok stx => pure stx
+   | .error error => throwError error
+ 
++/- The reducible comparison below follows Mathlib/Tactic/FailIfNoProgress.lean
++   (Thomas Murrills, Apache 2.0), pinned to 29dcec074de168ac2bf835a77ef68bbe069194c5.
++   The protocol returns a typed verdict after successful evaluation, so a tactic
++   throwing a similar diagnostic can never impersonate a no-progress verdict. -/
++def sameContext : List (Option LocalDecl) → List (Option LocalDecl) → MetaM Bool
++  | none :: xs, ys => sameContext xs ys
++  | xs, none :: ys => sameContext xs ys
++  | some x :: xs, some y :: ys => do
++    unless x.isLet == y.isLet && x.fvarId == y.fvarId do return false
++    unless (← withNewMCtxDepth <| isDefEq x.type y.type) do return false
++    if x.isLet then
++      unless (← withNewMCtxDepth <| isDefEq x.value y.value) do return false
++    sameContext xs ys
++  | [], [] => return true
++  | _, _ => return false
++
++def unchanged (old : MVarId) : TacticM Bool := do
++  let [newGoal] ← getUnsolvedGoals | return false
++  old.withContext do
++    let oldDecl ← old.getDecl
++    let newDecl ← newGoal.getDecl
++    unless (← withNewMCtxDepth <| withReducible <|
++        sameContext oldDecl.lctx.decls.toList newDecl.lctx.decls.toList) do return false
++    withNewMCtxDepth <| withReducible <| isDefEq oldDecl.type newDecl.type
++
+ partial def serve (states : Array Tactic.SavedState) : TacticM Unit := do
+   let line ← (← IO.getStdin).getLine
+   if line.isEmpty then throwError "GNN client disconnected"
+@@ -52,10 +77,19 @@ partial def serve (states : Array Tactic.SavedState) : TacticM Unit := do
+       let text ← match request.getObjValAs? String "tactic" with
+         | .ok value => pure value
+         | .error error => throwError error
++      let guard := (request.getObjValAs? Bool "progress_guard").toOption.getD false
++      let oldGoals ← getUnsolvedGoals
++      if guard && (text != "norm_num" || oldGoals.length != 1) then
++        throwError "Invalid progress guard request"
+       Term.withoutErrToSorry <| withoutRecover <| evalTactic (← parseBlock text)
+       Term.synthesizeSyntheticMVarsNoPostponing
+       let errors ← (← Core.getMessageLog).toList.filter (·.severity == .error) |>.mapM (·.toString)
+       unless errors.isEmpty do throwError (String.intercalate "\n" errors)
++      if guard then
++        if (← unchanged oldGoals.head!) then
++          before.restore (restoreInfo := true)
++          return (states, false, Json.mkObj [("status", toJson "no_progress"),
++            ("guard", toJson "single-goal-norm-num-v1")])
+       discard <| getUnsolvedGoals
+       let snapshot ← Tactic.saveState
+       return (states.push snapshot, false, ← describe states.size)

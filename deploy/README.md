@@ -32,7 +32,7 @@ binding fails instead of changing pending requests' interpretation.
 ## Full CPU build and startup
 
 The manifest pins Python base images, PostgreSQL, Omega/PeTTa, Lean, Mathlib,
-Pantograph, MORK, Rust, the provider source/patch, and model/tokenizer assets.
+Pantograph, MORK, Rust, the provider base, two ordered patches and model/tokenizer assets.
 The native build runs Rust tests and requires 97 native Python tests with no
 skips. Build logs are necessary evidence; file presence is not a passing gate.
 
@@ -43,7 +43,21 @@ bash scripts/build-containers.sh
 This downloads and builds substantial native/model dependencies. Application
 images retain Git, elan/lake and native Git metadata because runtime environment
 validation uses them. Receiver and provider use separate Python environments.
-Each application image and the native-assets image records the same build and release input scope at `/opt/atp/runtime-source.json`, including scripts, workflows and formal fixtures. The Docker context includes that scope. Release acceptance inspects all six image IDs, extracts each image inventory and compares every file hash with the checkout before running native tests. A missing inventory or stale image fails qualification; a matching tag alone is insufficient.
+All six images record build and release inputs at `/opt/atp/runtime-source.json`,
+including the v3 policy, scripts, workflows and formal fixtures. Release acceptance
+checks these inventories by immutable image ID. It independently hashes
+`maths_ai`, `pyproject.toml` and `uv.lock` in native-assets, provider and
+receiver-production. A missing input or unexpected file fails the check.
+
+The v2 runtime manifest pins a public base and reconstructs the committed phase 4
+package before adding construction and recovery support. To compare with a local
+Git repository containing both revisions, run this from the installed checkout.
+The command ignores uncommitted changes and uses a temporary checkout.
+
+```bash
+python -m omegaclaw.deployment_manifest --manifest deploy/runtime-manifest.json \
+  --root . check-provider --repository ../Mathematics-ai-atp
+```
 
 Set `PERSISTENT_ATP_DB_PASSWORD` in your environment or private root `.env`.
 The database receives it through libpq environment settings, so URI escaping is
@@ -64,8 +78,8 @@ installation bindings and Omega memory have separate named volumes.
 
 For native provider acceptance, mount an evidence directory writable by UID
 10001 and the deployment's `model-assets` volume into the provider image, then
-run its `native-test` command. It requires every test in the constructor,
-constructed-search and frozen-native scopes to execute without skips and writes
+run its `native-test` command. It enforces the [shared execution minimums](../src/omegaclaw/config/provider-native-tests.json)
+for construction, native search, replay, compiler evidence and recovery, rejects skips and writes
 `/evidence/native-provider-coverage.json`. It checks quantified goals, malformed
 commands, independent replay and negative controls. This gate must pass before
 claiming native readiness for release.
@@ -125,9 +139,13 @@ bash scripts/test-container-restart.sh omega .runs/restart-omega
 That driver starts the stack with its watcher already attached, kills the
 selected service during an observed native attempt, and checks both the final
 client report and original task/operation/run/budget identities. Use separate
-projects for `receiver` and `provider`. The provider interruption case must
-configure the client to expect an unverified outcome; frontier restoration is
-not available. A case that misses the active attempt fails.
+projects for `receiver` and `provider`. Leave recovery disabled for the
+conservative provider interruption control. For the separate `frontier` case
+enable `MATHS_AI_FROZEN_RECOVERY=1` on the provider in the override. The watcher
+requires a persisted split with queued work. It compares the stopped volume with
+the resumed attempt, ordered goals, next trial, charges and replay if solved.
+Missing the checkpoint leaves the control unexercised. See the
+[qualification guide](../docs/deployment-qualification.md#5-execution-guide).
 
 `scripts/test-container-mathlib-reuse.sh EVIDENCE_DIRECTORY` runs five required
 controlled Mathlib tests against the provisioned native assets and binding. It
@@ -149,8 +167,8 @@ Native builds and model downloads require substantially more disk and time
 than the reference profile. Reusing verified caches is supported; an empty-cache
 build and a cached reproduction are different evidence.
 
-Native frontier restoration and ThreadKeeper dispatch are outside this runtime's
-current contracts. The unpublished advanced MORK fork is excluded. No image
+Native frontier restoration is opt-in and limited to the same host and state
+volume. ThreadKeeper dispatch and the unpublished advanced MORK fork are excluded. No image
 publication or remote push is performed by these scripts.
 
 ## Remaining-task acceptance and release evidence
@@ -159,11 +177,22 @@ Release scripts run from the installed checkout; `PERSISTENT_ATP_PYTHON` can sel
 
 The manually dispatched `release-acceptance` workflow uses a provisioned
 `persistent-atp-native` runner. It requires native/reuse execution counts and
-runs a separate PostgreSQL job. Select `include_live` to require live refinement
-and deployed crash recovery. Each live case collects logs and stops its Compose project before the next case starts, releasing the default receiver port. A stop failure prevents subsequent cases. A run without live checks records `not-requested`
-and does not qualify a release. Configure the acceptance database password,
-private source access and model credentials on that runner; the scripts retain
-failure logs and source identities under `.runs/release`.
+runs a separate PostgreSQL job. For live qualification select `include_live`
+and set `v3_case` to the predeclared filename stem in `fixtures/proof_probe/`.
+For direct runs set `PERSISTENT_ATP_V3_CASE` instead. Configure the isolated
+database password, unique release run ID and DeepSeek credential. Live runs
+can incur model charges. The driver checks v1–v3 transport offline before
+starting the one-round case, two-round case, replay delivery and separate
+Omega, receiver and provider restarts. It collects logs and stops each project
+before reusing port 8765. A stop failure prevents subsequent cases.
+
+An early first-round success retains its proof and leaves the two-round case
+unexercised. Collection reconstructs the two-round result from the original
+workflow archive and compares it to `live/two-round/two-round.json`. A run
+without live checks records `not-requested` and cannot qualify a release.
+The scripts retain logs and source identities under `.runs/release`. The
+[additional phase controls](../docs/deployment-qualification.md#3-mandatory-controls)
+include the separate checkpoint restart and historical PostgreSQL inputs.
 
 From an installed checkout, run the benchmark cases with:
 

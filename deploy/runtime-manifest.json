@@ -1,5 +1,5 @@
 {
-  "format": "persistent-atp-runtime-v1",
+  "format": "persistent-atp-runtime-v2",
   "platform": {
     "os": "linux",
     "architecture": "amd64",
@@ -57,48 +57,24 @@
   "provider": {
     "source": {
       "url": "https://github.com/iCog-Labs-Dev/Mathematics-ai-atp.git",
-      "revision": "a0e35e090c14bd36147ca651aebdae5c4f771495"
+      "revision": "dc98ed22a4e1aa330c2ed28303bc75ea595a6310"
     },
-    "patch": {
-      "path": "patches/mathematics-ai-atp/native-tactic-construction-v1.patch",
-      "sha256": "a2498def82e348907a4c9d058421ba8d7ac4fac5afab99549a854283c8750c49"
+    "target_revision": "2a246104903081298659235bd704434f7665a4ec",
+    "target_sha256": "be74961239670667ea9e9fc140d3f02efa09c409908f4c867accc4b31df0d802",
+    "phase_patch": {
+      "path": "patches/mathematics-ai-atp/phase4-provider.patch",
+      "sha256": "e1936cec05eb55895476c485aa493b9c1c8a2d05f8c84bfa251b80bf4238f223"
     },
-    "paired_manifest": {
-      "path": "patches/mathematics-ai-atp/native-tactic-construction-v1.json",
-      "sha256": "f93f1acafe910b49056cdcee33828bccd3996292ac2a47a64fdd4bafc6b69f58"
+    "construction_patch": {
+      "path": "patches/mathematics-ai-atp/phase4-construction.patch",
+      "sha256": "6aa7d0a74aa1a2d290a6e6ac978b0b1a42cb42d56f8d083e1a87867fc5eace5b"
+    },
+    "inventory": {
+      "path": "patches/mathematics-ai-atp/phase4-inventory.json",
+      "sha256": "9bd4fbabaad2d5815be362216ceaf134f41356b3cf02f953d84fa2e6bac93447"
     },
     "deployment": "constructed",
-    "profile": "constructed-best-first-v1",
-    "replay_patch": {
-      "path": "patches/mathematics-ai-atp/replay-receipts-v1.patch",
-      "sha256": "ae761f489a7d69153b82698370d9a51254933111220d33d10947b73eb7e2b05e"
-    },
-    "replay_manifest": {
-      "path": "patches/mathematics-ai-atp/replay-receipts-v1.json",
-      "sha256": "a1e5e49f1a115aaa8e24de23b7e536dc990e1cf1dfadf0285b92882404d65621"
-    },
-    "extensions": [
-      {
-        "patch": {
-          "path": "patches/mathematics-ai-atp/local-applications-v1.patch",
-          "sha256": "8883ae61c3ca9316ce9742c502d5c931acc037d0a25095e1462323726afedae2"
-        },
-        "manifest": {
-          "path": "patches/mathematics-ai-atp/local-applications-v1.json",
-          "sha256": "d75130ec5e506a4f5c8131e922b59289988433935ed9a5091d7ed375a5caa563"
-        }
-      },
-      {
-        "patch": {
-          "path": "patches/mathematics-ai-atp/nonprogress-guard-v1.patch",
-          "sha256": "c340237e53d5bad7739d51a5284124252ef96e708de1b7410e2a801449df8860"
-        },
-        "manifest": {
-          "path": "patches/mathematics-ai-atp/nonprogress-guard-v1.json",
-          "sha256": "d020017868667dbd514fe17d5f98e81898b62ab7d70011e2b358b062e7f580f8"
-        }
-      }
-    ]
+    "profile": "constructed-best-first-v1"
   },
   "assets": {
     "gnn": {
