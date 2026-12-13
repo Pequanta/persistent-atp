@@ -1,5 +1,7 @@
 # ATP remediation plan and implementation log
 
+The [deployment qualification specification](deployment-qualification.md) defines the evidence required to qualify the phase 1–4 branches, the current deployment blockers and the distinction between local and release acceptance. It includes a [v3 budget](deployment-qualification/bounded-v3.json) for the acceptance client. This documentation update did not run a deployment.
+
 13 December 2026 · [Assessment and reproductions](implementation-assessment-2026-12-13/README.md)
 
 The receiver starts at `2e6d5b2` on `fix/atp-evidence-and-research`. The provider starts at `5d1d8e3` on `fix/atp-settlement-and-traces` with local student work already present. Feature branches build on the respective fixes. This file records both workstreams. Tests of historical evidence and synthetic failures are distinct from a new deployed benchmark.
@@ -196,3 +198,9 @@ All counts below are per invocation and overlap. Skipped tests remain unverified
 - Additional v3 checks established that success on the first retry avoids generating a second response. A malformed second response settled through its own retained receipt, consumed exactly two research slots and never reopened the first generation.
 - The final broad receiver run passed **2,476 tests and 152 subtests**, with 131 skipped and a Starlette deprecation warning. The configured test roots included the Omega tests in that run. The final round-only run passed all **seven** tests, including two added after broad collection. The counts overlap.
 - No production rollout, paid research generation or held-out model comparison was run. The receiver controls used scripted proposals, Lean and local service fixtures. The native MCTS checks used a local executable without starting a deployed search service. The PostgreSQL range path still needs a provisioned database trial.
+
+### Deployment qualification specification · 13 December 2026
+
+- Added the [acceptance criteria and execution guide](deployment-qualification.md) and the [policy-only v3 input](deployment-qualification/bounded-v3.json). The example matches the managed task budget above. The manifest input check passed for its own pinned provider and patches. The effective provider in a new image still needs comparison with the paired branch.
+- Reproduced the acceptance client emitting `bounded-v1` with three cycles and two research generations. Omega rejected that frame before dispatch. The deployment preflight must pass after the client is corrected.
+- Two local checks of the guide's offline evidence command passed using controlled search, native Lean replay and fixture reports. It accepted a two-round export, rejected a changed count and classified a valid early success as a missed two-round path. These checks used the fixture budgets. The deployed services and live model remain untested against the proposed criteria.
