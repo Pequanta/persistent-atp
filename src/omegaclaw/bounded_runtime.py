@@ -107,7 +107,7 @@ class BoundedRefinementWorkflow:
                 'operation':kind,'arguments':args}
             previous=self.ledger.step(task,name)
             if previous:
-                if state['request']['policy'].get('version')==2 and request!=json.loads(previous['request_body']):
+                if state['request']['policy'].get('version') in (2,3) and request!=json.loads(previous['request_body']):
                     raise BoundedBlocked('saved bounded request body changed under its logical identity')
                 request=json.loads(previous['request_body'])
             job,_=service.jobs.submit(request)
@@ -176,16 +176,21 @@ class BoundedRefinementWorkflow:
                 'selection':state.get('selection'),'selection_exclusions':state.get('selection_exclusions',[]),
                 'usage':self.ledger.usage(task),'parent_result':state.get('parent_result'),
                 'steps':[{key:row[key] for key in ('step','child','body_hash','search_cap','replay_cap','search_used','replay_used','status')} for row in steps]}
-            if state['request']['policy'].get('version')==2:
+            version = state['request']['policy'].get('version', 1)
+            if version in (2,3):
                 from .usage_audit import ParentUseAudit
                 executor=ParentUseAudit(service)
                 with self.ledger.transaction():executor.release(task)
-                report.update(format='persistent-atp-bounded-refinement-v2',workflow_version=2,
-                    candidate_chain=state.get('candidate_chain',[]),use_audit_account=executor.account(task),
-                    research_generations=int(bool(service.jobs.research_state(self.ledger.step(task,'research')['child']).get('generation_started')))
-                        if self.ledger.step(task,'research') else 0)
-                generation=service.jobs.conn.execute('SELECT * FROM bounded_generations WHERE task=?',(task,)).fetchone()
-                report.update(research_generations=int(generation is not None),research_generation=dict(generation) if generation else None)
+                report.update(format=f'persistent-atp-bounded-refinement-v{version}',workflow_version=version,
+                    use_audit_account=executor.account(task))
+                if version == 2:
+                    generation=service.jobs.conn.execute('SELECT * FROM bounded_generations WHERE task=?',(task,)).fetchone()
+                    report.update(candidate_chain=state.get('candidate_chain',[]),
+                        research_generations=int(generation is not None),research_generation=dict(generation) if generation else None)
+                else:
+                    generations=self.ledger.round_generations(task)
+                    report.update(rounds=state.get('rounds',[]),research_generations=len(generations),
+                        generation_receipts=generations, candidate_screen=state.get('candidate_screen'))
                 for data,row in zip(report['steps'],steps):
                     data.update(request=json.loads(row['request_body']),outcome=json.loads(row['outcome']) if row['outcome'] else None)
                     formal=service.jobs.formal_state(row['child'])
@@ -235,6 +240,11 @@ class BoundedRefinementWorkflow:
             if state['request']['policy'].get('version')==2:
                 result.update(component_mode='bounded-refinement-v2',candidate_chain=state.get('candidate_chain',[]),
                     use_audit_account=report['use_audit_account'],research_generations=report['research_generations'],phase_counts=report['phase_counts'])
+            if version == 3:
+                from .research_rounds import counts
+                result.update(component_mode='bounded-refinement-v3', rounds=report['rounds'],
+                    use_audit_account=report['use_audit_account'], research_generations=report['research_generations'],
+                    **counts(steps))
             for key in ('lemma_use_audit_artifact','refinement_artifact'):
                 attempt=state.get('parent_result') or state.get('initial_result') or {}
                 if attempt.get(key):result[key]=attempt[key]
@@ -248,7 +258,7 @@ class BoundedRefinementWorkflow:
     def run(self,task,proof,policy,*,expected_revision,theorem_hash,deadline,cancelled=lambda:False,on_progress=None):
         arguments=dict(expected_revision=expected_revision,theorem_hash=theorem_hash,deadline=deadline,
             cancelled=cancelled,on_progress=on_progress)
-        if policy.get('version')!=2:return self._run(task,proof,policy,**arguments)
+        if policy.get('version') not in (2,3):return self._run(task,proof,policy,**arguments)
         # Serialize duplicate receivers across threads/processes. Kernel file
         # ownership disappears on process death; durable phase records do not.
         import fcntl
@@ -306,8 +316,13 @@ class BoundedRefinementWorkflow:
                 phase=state['phase']
                 if on_progress:on_progress({'proof_id':proof,'phase':'bounded-'+phase,
                     'lifecycle':'running','bounded_usage':self.ledger.usage(task),
-                    'cycles_used':sum(self.ledger.step(task,name) is not None for name in ('initial','refine')),
-                    'research_used':int(self.ledger.step(task,'research') is not None)})
+                    'cycles_used':sum(self.ledger.step(task,name) is not None for name in ('initial','refine','refine:1','refine:2')),
+                    'research_used':sum(self.ledger.step(task, n) is not None for n in ('research','research:1','research:2'))})
+                if phase == 'round-complete':
+                    outcome = state['parent_result']
+                    return self._finish(task,'TARGET_VERIFIED' if service._status(proof)['formal_verified']
+                        else 'TASK_CANCELLED' if cancelled() else 'TASK_DEADLINE_REACHED' if stopped()
+                        else outcome.get('reason') or outcome.get('error_code') or 'PARENT_REMAINS_UNVERIFIED')
                 if phase=='select' and state['research_result'].get('error_code') in SETTLEMENT_CODES:
                     return self._finish(task,state["research_result"]["error_code"])
                 from .candidate_fallback import step_name, tick
@@ -334,12 +349,22 @@ class BoundedRefinementWorkflow:
                     self._checkpoint(task,phase='research',obstruction_id=contexts[0]['obstruction_id'],
                         previous_declaration_id=outcome['selected_move_id'])
                 elif phase=='research':
+                    if policy.get('version') == 3:
+                        from .research_rounds import require_capacity
+                        require_capacity(self.ledger, task, policy_obj)
                     obstruction=state['obstruction_id']
                     outcome=self._execute(task,phase,'lemma-bridge',{'proof':proof,'obstruction':obstruction},0,0,
                         lambda child,s:service.research.run(proof,obstruction,child,cancelled=stopped))
                     self._checkpoint(task,phase='select',research_result=outcome)
                     if outcome.get('error_code') in SETTLEMENT_CODES:return self._finish(task,outcome["error_code"])
                     if stopped():return self._finish(task,'TASK_CANCELLED' if cancelled() else 'TASK_DEADLINE_REACHED')
+                elif phase == 'select' and policy.get('version') == 3:
+                    from .research_rounds import choose
+                    selection, exclusions = choose(service, state)
+                    self._checkpoint(task, selection=selection, selection_exclusions=exclusions,
+                        phase='formalize' if selection else 'no-plan')
+                elif phase == 'no-plan':
+                    return self._finish(task, 'NEW_MATHEMATICAL_PLAN_REQUIRED')
                 elif phase=='select':
                     exclusions=[];selection=None
                     for identity in state['research_result']['hypothesis_ids']:
@@ -364,10 +389,23 @@ class BoundedRefinementWorkflow:
                         'expected_revision':str(state['last_revision'])},0,0,
                         lambda child,s:service._formalize_hypothesis(proof,selected['id'],child,
                             expected_revision=str(s['last_revision']),cancelled=stopped))
+                    if policy.get('version') == 3:
+                        from .research_rounds import screen_candidate
+                        assessment = screen_candidate(service,state,outcome) if not stopped() and outcome.get('formalization_ready') else {}
+                        decision = assessment.get('decision')
+                        reason = ('TASK_CANCELLED' if cancelled() else 'TASK_DEADLINE_REACHED' if stopped()
+                            else decision['reason'] if decision else None if outcome.get('formalization_ready')
+                            else outcome.get('error_code') or 'CANDIDATE_REVIEW_REQUIRED')
+                        self._checkpoint(task,formalization_result=outcome,candidate_screen=assessment,
+                            phase='candidate-stopped' if reason else 'verify',stop_reason=reason,
+                            candidate_claim_id=outcome.get('claim_id'))
+                        continue
                     self._checkpoint(task,formalization_result=outcome)
                     if stopped():return self._finish(task,'TASK_CANCELLED' if cancelled() else 'TASK_DEADLINE_REACHED')
                     if not outcome.get('formalization_ready'):return self._finish(task,outcome.get('error_code') or 'CANDIDATE_REVIEW_REQUIRED')
                     self._checkpoint(task,phase='verify',candidate_claim_id=outcome['claim_id'])
+                elif phase == 'candidate-stopped':
+                    return self._finish(task, state['stop_reason'])
                 elif phase=='verify':
                     budget=to_dict(policy_obj.candidate);claim=state['candidate_claim_id']
                     outcome=self._execute(task,phase,'formal-search',{'proof':proof,'claim':claim,'budget':json.dumps(budget)},
@@ -386,6 +424,10 @@ class BoundedRefinementWorkflow:
                         lambda child,s:service.refinement.run(child,proof,s['previous_declaration_id'],s['candidate_claim_id'],budget,
                             expected_revision=s['last_revision'],expected_theorem_hash=theorem_hash,deadline=deadline,
                             replay_budget=replay,cancelled=stopped))
+                    if policy.get('version') == 3:
+                        from .research_rounds import complete_round
+                        complete_round(self, task, state, outcome, stopped)
+                        continue
                     self._checkpoint(task,parent_result=outcome)
                     return self._finish(task,'TARGET_VERIFIED' if service._status(proof)['formal_verified']
                         else 'TASK_CANCELLED' if cancelled() else 'TASK_DEADLINE_REACHED' if stopped()

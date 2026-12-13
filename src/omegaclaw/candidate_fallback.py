@@ -10,6 +10,8 @@ from .candidate_screen import screen
 
 
 def step_name(state, phase):
+    if state['request']['policy'].get('version') == 3 and phase in {'research','formalize','verify','refine'}:
+        return f"{phase}:{state.get('round', 1)}"
     return f"{phase}:{state['selection']['ordinal']}" if state['request']['policy'].get('version')==2 and phase in {'formalize','verify'} else phase
 
 

@@ -592,6 +592,13 @@ class ReferenceReceiver:
                         cycles_used=sum(ledger.step(task,name) is not None for name in ('initial','refine')),
                         research_used=int(ledger.step(task,'research') is not None),
                         candidate_attempts=(len(bounded_state.get('candidate_chain',[])) if getattr(request.action.policy,'version',1)==2 else int(ledger.step(task,'verify') is not None)))
+                    if getattr(request.action.policy,'version',1)==3:
+                        from .research_rounds import counts
+                        from .usage_audit import ParentUseAudit
+                        steps=self.service.jobs.conn.execute('SELECT step FROM bounded_steps WHERE task=?',(task,))
+                        outcome.update(**counts(steps), rounds=bounded_state.get('rounds',[]),
+                            research_generations=len(ledger.round_generations(task)),
+                            use_audit_account=ParentUseAudit(self.service).account(task))
                     if getattr(request.action.policy,'version',1)==2:
                         from .usage_audit import ParentUseAudit
                         generation=self.service.jobs.conn.execute('SELECT 1 FROM bounded_generations WHERE task=?',(task,)).fetchone()
@@ -738,8 +745,8 @@ class ReferenceReceiver:
                     for key, format_ in (('bounded_audit_artifact','persistent-atp-bounded-refinement-v1'),
                                          ('lemma_use_audit_artifact', 'persistent-atp-lemma-use-audit-v1'),
                                          ('refinement_artifact', 'persistent-atp-parent-refinement-v1')):
-                        if key=='bounded_audit_artifact' and isinstance(action,BoundedRefine) and getattr(action.policy,'version',1)==2:
-                            format_='persistent-atp-bounded-refinement-v2'
+                        if key=='bounded_audit_artifact' and isinstance(action,BoundedRefine) and getattr(action.policy,'version',1) in (2,3):
+                            format_=f'persistent-atp-bounded-refinement-v{action.policy.version}'
                         ref = outcome.get(key)
                         node = self.service.view.node(ref) if isinstance(ref, str) else None
                         if (node is not None and node.label == 'Artifact' and node.fields.get('format') == format_

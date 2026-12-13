@@ -25,42 +25,7 @@ def validate_v2_report(service,report):
             or generations==0 and generation is not None):raise ValueError('task-wide generation claim differs from original operation')
     if report.get('phase_counts')!=phase_counts(steps,chain,generations):raise ValueError('candidate and independent replay counts differ from retained dispatches')
     seen=set();response=None;prior=None
-    for row in steps:
-        request=row.get('request') or {}
-        if (row.get('body_hash')!=content_hash(request)
-                or request.get('request_id')!=content_hash(['bounded-step',report['task_operation_id'],row['step']])[7:]
-                or request.get('arguments',{}).get('proof')!=report['proof_id']):
-            raise ValueError('versioned dispatch identity differs from its immutable body')
-    for row in steps:
-        phase=row['step'].split(':')[0]
-        expected_kind={'initial':'proof-cycle','research':'lemma-bridge','formalize':'hypothesis-formalize','verify':'formal-search','refine':'parent-refine'}[phase]
-        if row['request']['operation']!=expected_kind:raise ValueError('candidate child operation kind differs')
-        if phase not in {'initial','verify','refine'}:continue
-        evidence=row.get('execution_evidence') or {}
-        binding=evidence.get('binding')
-        if binding is None:
-            if row['search_used'] or row['replay_used']:raise ValueError('charged formal work lacks original execution evidence')
-            continue
-        outcome=row.get('outcome') or {};run=_node(service,outcome['run_id'],'FormalRun')
-        if json.loads(_artifact(service,run.fields['provider_binding_artifact']))!=binding:
-            raise ValueError('phase execution evidence differs from committed run')
-        snapshot=binding['snapshot'];request=binding['request']
-        if (snapshot['request_digest']!=content_hash(request) or request['run_id']!=run.node_id
-                or snapshot.get('result')!=json.loads(_artifact(service,run.fields['provider_result_artifact']))):
-            raise ValueError('phase request or result binding differs')
-        cost=snapshot['budget'];used=cost.get('consumed_steps') if cost.get('consumed_steps_exact') is True else row['search_cap']
-        if row['search_used']!=used:raise ValueError('phase charged search cost differs from native evidence')
-        receipt=evidence.get('receipt')
-        if receipt:
-            used=receipt.get('verification_cost',{}).get('tactic_steps')
-            if row['replay_used']!=(used if type(used) is int else row['replay_cap']):raise ValueError('phase replay charge differs')
-            req=evidence.get('replay_request');operation=evidence.get('replay_operation')
-            if not req or not operation or operation.get('receipt')!=receipt or operation.get('request')!=req or operation.get('status')!='completed':
-                raise ValueError('phase replay lacks bound terminal receipt')
-            if (operation.get('replay_id')!=content_hash(req) or req.get('budget')!=policy['replay']
-                    or any(receipt.get(k)!=req.get(k) for k in ('run_id','certificate_hash','source_artifact_hash','input_artifact_hash','environment_hash'))):
-                raise ValueError('phase replay request identity differs')
-        elif row['replay_used']!=0:raise ValueError('unstarted replay cannot carry incurred cost')
+    validate_dispatches(service, report)
     last_dispatch_index = -1
     dispatch_index = {row['step']: index for index, row in enumerate(steps)}
     for ordinal,entry in enumerate(chain,1):
@@ -269,3 +234,43 @@ def _validate_audit_account(service, report, parent_step):
             or report['reason'] not in {'PARENT_USE_AUDIT_TIMEOUT', 'TASK_CANCELLED', 'TASK_DEADLINE_REACHED'}):
         raise ValueError('parent use outcome contradicts its timeout receipt')
     return account
+
+
+def validate_dispatches(service, report):
+    steps, policy = report["steps"], report["policy"]
+    for row in steps:
+        request=row.get('request') or {}
+        if (row.get('body_hash')!=content_hash(request)
+                or request.get('request_id')!=content_hash(['bounded-step',report['task_operation_id'],row['step']])[7:]
+                or request.get('arguments',{}).get('proof')!=report['proof_id']):
+            raise ValueError('versioned dispatch identity differs from its immutable body')
+    for row in steps:
+        phase=row['step'].split(':')[0]
+        expected_kind={'initial':'proof-cycle','research':'lemma-bridge','formalize':'hypothesis-formalize','verify':'formal-search','refine':'parent-refine'}[phase]
+        if row['request']['operation']!=expected_kind:raise ValueError('candidate child operation kind differs')
+        if phase not in {'initial','verify','refine'}:continue
+        evidence=row.get('execution_evidence') or {}
+        binding=evidence.get('binding')
+        if binding is None:
+            if row['search_used'] or row['replay_used']:raise ValueError('charged formal work lacks original execution evidence')
+            continue
+        outcome=row.get('outcome') or {};run=_node(service,outcome['run_id'],'FormalRun')
+        if json.loads(_artifact(service,run.fields['provider_binding_artifact']))!=binding:
+            raise ValueError('phase execution evidence differs from committed run')
+        snapshot=binding['snapshot'];request=binding['request']
+        if (snapshot['request_digest']!=content_hash(request) or request['run_id']!=run.node_id
+                or snapshot.get('result')!=json.loads(_artifact(service,run.fields['provider_result_artifact']))):
+            raise ValueError('phase request or result binding differs')
+        cost=snapshot['budget'];used=cost.get('consumed_steps') if cost.get('consumed_steps_exact') is True else row['search_cap']
+        if row['search_used']!=used:raise ValueError('phase charged search cost differs from native evidence')
+        receipt=evidence.get('receipt')
+        if receipt:
+            used=receipt.get('verification_cost',{}).get('tactic_steps')
+            if row['replay_used']!=(used if type(used) is int else row['replay_cap']):raise ValueError('phase replay charge differs')
+            req=evidence.get('replay_request');operation=evidence.get('replay_operation')
+            if not req or not operation or operation.get('receipt')!=receipt or operation.get('request')!=req or operation.get('status')!='completed':
+                raise ValueError('phase replay lacks bound terminal receipt')
+            if (operation.get('replay_id')!=content_hash(req) or req.get('budget')!=policy['replay']
+                    or any(receipt.get(k)!=req.get(k) for k in ('run_id','certificate_hash','source_artifact_hash','input_artifact_hash','environment_hash'))):
+                raise ValueError('phase replay request identity differs')
+        elif row['replay_used']!=0:raise ValueError('unstarted replay cannot carry incurred cost')

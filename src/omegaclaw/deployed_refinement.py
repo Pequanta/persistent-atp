@@ -11,12 +11,12 @@ from commit_gate.apply import apply_ops
 from commit_gate.ops import ops_from_dicts
 from commit_gate.state import MemoryView
 from .export import check_export
-from .lemma_reuse import _artifact, _node, validate_export_binding
+from .lemma_reuse import _artifact, _node, validate_export_binding, members, lemma_names
 from .refinement_evidence import budget_evidence, verified_claim
 from commit_gate.canon import content_hash
 
 
-def research_provenance(service, research, hypothesis, *, bounded_report, workspace_id):
+def research_provenance(service, research, hypothesis, *, bounded_report, workspace_id, step='research'):
     """Bind captured content to the committed child request, not receipt-local hashes."""
     from alignment.llm_client import extract_json_from_text
     provenance = research.get('provenance') or {}
@@ -30,13 +30,13 @@ def research_provenance(service, research, hypothesis, *, bounded_report, worksp
         request = validate_request(parse_json(body.decode('utf-8')))
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError('research provenance lacks its exact admitted request bytes') from error
-    steps = [row for row in bounded_report.get('steps', []) if row.get('step') == 'research']
+    steps = [row for row in bounded_report.get('steps', []) if row.get('step') == step]
     task = bounded_report.get('task_operation_id')
     if (len(steps) != 1 or not isinstance(task, str) or not task
             or not isinstance(workspace_id, str) or not workspace_id
             or steps[0].get('status') != 'settled' or steps[0].get('child') != research['operation_id']
             or steps[0].get('body_hash') != content_hash(request)
-            or request['request_id'] != content_hash(['bounded-step', task, 'research'])[7:]
+            or request['request_id'] != content_hash(['bounded-step', task, step])[7:]
             or request['workspace'] != workspace_id):
         raise ValueError('research receipt differs from its committed child request')
     if (receipt.get('format') != 'persistent-atp-research-response-v1'
@@ -108,7 +108,8 @@ def bounded_audit(service, proof, outcome):
     if not ref or not any(e.dst_id == ref for e in service.view.edges_from(proof + '/c-1', 'HAS_ARTIFACT')):
         raise ValueError('refinement lacks its committed bounded audit')
     report = json.loads(_artifact(service, ref))
-    if (report.get('format') != ('persistent-atp-bounded-refinement-v2' if report.get('policy',{}).get('version')==2 else 'persistent-atp-bounded-refinement-v1') or report.get('proof_id') != proof
+    version = report.get('policy',{}).get('version',1)
+    if (version not in (1,2,3) or report.get('format') != f'persistent-atp-bounded-refinement-v{version}' or report.get('proof_id') != proof
             or not isinstance(report.get('task_operation_id'), str) or not report['task_operation_id']
             or outcome.get('operation_id', report['task_operation_id']) != report['task_operation_id']
             or report.get('reason') != outcome.get('reason') or report.get('usage') != outcome.get('bounded_usage')):
@@ -120,11 +121,18 @@ def parent_use_audit(service, proof, parent, binding_ref, audit_ref):
     """A supplied lemma is demonstrated reuse only after a bound native-use check."""
     binding = json.loads(_artifact(service, binding_ref))
     validate_export_binding(service, binding)
-    candidate = verified_claim(service, proof, binding['claim_id'], declaration_id=binding['declaration_id'])
-    if (candidate['certificate_id'] == parent['certificate_id']
-            or candidate['native_source_hash'] != binding.get('native_replay_source_hash')
-            or not any(e.dst_id == binding['claim_id'] for e in service.view.edges_from(parent['claim_id'], 'DEPENDS_ON'))):
-        raise ValueError('reuse lacks its separate verified parent dependency')
+    dependencies = {e.dst_id:e for e in service.view.edges_from(parent['claim_id'], 'DEPENDS_ON')}
+    for item in members(binding):
+        candidate = verified_claim(service, proof, item['claim_id'], declaration_id=item['declaration_id'])
+        if (candidate['certificate_id'] == parent['certificate_id']
+                or candidate['native_source_hash'] != item.get('native_replay_source_hash')
+                or item['claim_id'] not in dependencies):
+            raise ValueError('reuse lacks its separate verified parent dependency')
+        if 'lemmas' in binding:
+            fields = dependencies[item['claim_id']].fields
+            if (fields.get('certificate_id') != item['certificate_id'] or fields.get('replay_id') != item['replay_id']
+                    or fields.get('source_version') != item['native_replay_source_hash']):
+                raise ValueError('reuse differs from pinned parent dependency version')
     if not audit_ref or not any(e.dst_id == audit_ref for e in service.view.edges_from(parent['claim_id'], 'HAS_ARTIFACT')):
         raise ValueError('parent independent replay lacks a committed actual-use audit')
     audit = json.loads(_artifact(service, audit_ref))
@@ -135,12 +143,13 @@ def parent_use_audit(service, proof, parent, binding_ref, audit_ref):
         'certificate_id': parent['certificate_id'], 'certificate_hash': parent['certificate_hash'],
         'environment_hash': parent['environment_hash'], 'source_artifact_hash': parent['source_artifact_hash'],
         'source_hash': parent['native_source_hash'], 'lemma_binding_artifact': binding_ref,
-        'parent_name': parent['lean_name'], 'lemma_name': binding['lean_name']}
+        'parent_name': parent['lean_name'], 'lemma_name': lemma_names(binding)}
     if (any(audit.get(k) != v for k, v in expected.items()) or audit.get('used') is not True
             or type(audit.get('exit_code')) is not int or audit['exit_code'] != 0
             or audit.get('audit_environment') != binding.get('audit_environment')):
         raise ValueError('parent independent replay lacks a bound successful actual-use audit')
-    return {'artifact': audit_ref, 'lemma_name': binding['lean_name'], 'claim_id': binding['claim_id']}
+    return {'artifact': audit_ref, 'lemma_name': lemma_names(binding),
+            'claim_id': [item['claim_id'] for item in members(binding)] if 'lemmas' in binding else binding['claim_id']}
 
 
 def assess_refinement_export(raw, final, policy, *, literal_target, operations=()):
@@ -158,6 +167,9 @@ def assess_refinement_export(raw, final, policy, *, literal_target, operations=(
     if report.get('policy') != policy:
         raise ValueError('refinement audit differs from original task limits')
     steps = report.get('steps') or []
+    if policy.get('version') == 3:
+        from .round_evidence import verified_rounds
+        return verified_rounds(service, report, outcome, final['operations']['bounded-refinement']['workspace_id'])
     if policy.get('version')==2:
         from .fallback_evidence import validate_v2_report
         validate_v2_report(service,report)

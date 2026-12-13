@@ -126,3 +126,73 @@ The branches below build on the preceding phase in each checkout. The entries su
 - The [native control](implementation-assessment-2026-12-13/frontier_control.py) and the [provider process control](implementation-assessment-2026-12-13/provider_restart_control.py) hard-exit a temporary process with two live siblings. A new process restored one prefix step and finished both children. The provider reopened its own SQLite run, retained one attempt, charged three search steps, one reconstruction and three internal verification steps. A separate independent replay verified the certificate. The controls use a deterministic policy and real Lean. The provider control uses in-process worker transport. Three additional provisioned tests passed with the actual frozen model including source replay and rejection of invalid proofs. They did not kill the trained worker.
 - Local checkpoint and observation tests passed 36. Provider ownership, compiler and lifecycle tests passed 19. Multi-host takeover, MCTS tree restoration and simultaneous failure of the receiver and deployed provider are unqualified. Keep recovery opt-in.
 - Reproduce from the receiver root using the environment above and `(cd ../Mathematics-ai-atp && PYTHONPATH=. .venv/bin/python -B "$review/provider_restart_control.py")`. The control manages its own temporary state and flag.
+
+### Phase 4 · `feat/atp-phase4-research` in both repositories
+
+- [Client policy](../packages/persistent-atp-client/src/persistent_atp_client/models.py) and the contract 2.4 schema accept an explicit `RefinementPolicyV3`. The public Omega marker is `bounded-v3`. The existing policies retain their original allowances. A v3 task can make one initial parent attempt and at most two research, candidate and parent rounds. It stops on verification, a refusal, a missing new obstruction, cancellation, expiry or insufficient allowance. Each round protects the candidate and parent search and replay ceilings before requesting research. Each generation has a durable reservation and a response digest. Uncertain delivery still requires reconciliation.
+- [Round selection](../src/omegaclaw/research_rounds.py) takes the first new mathematical proposal with a complete specification and two distinct consequences. The first describes the proposed parent application. The rest describe remaining obligations. A repeat from an earlier round is excluded. These are model proposals and neither their relevance nor their truth follows from their schema. The request includes prior supplied claims and up to three existing critic records, with an omitted count. This policy does not invoke an additional critic. Candidate screening reuses the finite witness and equal-budget preflight rules.
+- The [obstruction compiler](../src/context_compiler/obstruction_runtime.py) once paired a later formal run with a previously retrieved obstruction from the same claim. The new control reproduced this in round two. Retrieval is now scoped to the leased obstruction, its producing run, states and attempts. The round and predecessor are checkpointed together. Completion of a previous round cannot allocate a new research slot for the same obstruction.
+- [Lemma reuse](../src/omegaclaw/lemma_reuse.py) accepts exactly two distinct standalone declarations only through the second bounded refinement under the same proof, imports and pinned environment. The receiver reconstructs and rechecks the original certified binding, records both versions on dependency edges, exposes both declarations to formalization and supplies their checked source to Lean. A fresh compiler inspects the parent proof value for **every** requested constant before promotion. This proves actual use in that term. It does not prove no alternative proof exists.
+- [Gate checks](../src/commit_gate/dependencies.py) independently bind the claim, source, certificate, replay, dependency versions and successful use audit. Compiler metadata, when present, must include all supplied names. A coordinator omitting the failed audit could not promote the replayed parent. [Offline reconstruction](../src/omegaclaw/round_evidence.py) checks the original dispatches, native charges, generation receipts, selected plans, obstruction lineage and actual-use evidence. The report remains separate from live model provenance.
+- Provider `2a24610` checks the closed expression, ordered local names, seed fingerprint and distinct declared universe names on MCTS replay. Its receipt records `replay_scope=closed-statement` and `source_prefix_replayed=false`. The fixture backend now supplies the full statement like the search implementation. A native control admitted the parent signature and confirmed that a fresh Pantograph session could resolve an imported proof but could not resolve the source-local lemma. MCTS parent reuse stays disabled. It needs an environment that carries the checked prefix through search and replay and a parent proof-term audit.
+
+### Reproducing the new behavior
+
+From the receiver checkout with the environment variables above, the [round controls](../src/omegaclaw/tests/test_research_rounds.py) use controlled model and search responses, actual native Lean compilation, real receiver jobs and gated journal writes. The positive control used two generations, three parent attempts, two candidate searches, nine search steps, three replay steps and one parent use audit. A restart between rounds preserved the first generation. Withdrawing either lemma tainted the parent and left the other verified. Negative controls rejected a missing plan, an altered generation identity and an unused second lemma. An insufficient budget stopped before a second generation. These controls do not measure general proof success.
+
+```bash
+.venv/bin/python -m pytest -q src/omegaclaw/tests/test_research_rounds.py packages/persistent-atp-client/tests/test_bounded_contract.py
+```
+
+For a managed task use the existing proof or creation fields and set the following explicit limits. The numbers are an example, not a performance recommendation.
+
+```json
+{
+  "refinement_policy": "bounded-v3",
+  "max_cycles": 3,
+  "max_research": 2,
+  "timeout_seconds": 600,
+  "refinement_budget": {
+    "version": 3,
+    "initial": {"max_steps": 48, "wall_clock_ms": 30000},
+    "candidate": {"max_steps": 48, "wall_clock_ms": 30000},
+    "parent": {"max_steps": 48, "wall_clock_ms": 30000},
+    "replay": {"max_steps": 64, "wall_clock_ms": 15000},
+    "total_search_steps": 240,
+    "total_replay_steps": 320,
+    "max_parent_attempts": 3,
+    "max_research": 2
+  }
+}
+```
+
+### Native shared assignment follow-up
+
+The [paired replay control](implementation-assessment-2026-12-13/shared_replay_control.py) used the MCTS image `a8d18f2fd427` and its companion Lean 4.10.0-rc1 executable with SHA-256 `c847127b1a75d574f3e6d86c53c431c761dea0730773a524685ee0624c10acb8`. For `∃ n : Nat, n = 0`, Lean closed the witness goal by assignment after `constructor` and `rfl`. A different session replayed the portable artifact and certified the same proof. The receiver kept child slot 1 with a complete inspection after step 2 and no invented command. It rejected a changed slot, a later boundary and an unresolved hole. Two live provider tests passed for this assignment and repeated identical sibling targets. This supersedes the earlier absence of a native replay control. Public v2 still rejects publication of a shared assignment as a tactic. A versioned protocol for that case remains open.
+
+Set `PANTOGRAPH_TEST_REPL` to the matching companion executable in its Lake checkout and run from the receiver root. The script uses the provider interpreter for Lean and the receiver interpreter for diagnostic validation.
+
+```bash
+(cd ../Mathematics-ai-atp && export PANTOGRAPH_TEST_SOURCE_ROOT="$PWD/lean_project" && PYTHONPATH=. .venv/bin/python -B "$review/shared_replay_control.py")
+```
+
+### Paired local history
+
+| Branch in each repository | Receiver | Provider |
+|---|---|---|
+| `feat/atp-phase1-integrity` | `151dbd0` | `ee0b7cf` |
+| `feat/atp-phase2-evidence` | `6cd401a` | `d7688f5` |
+| `feat/atp-phase3-frontier` | `681ef65` | `8ad747e` |
+| `feat/atp-phase4-research` | This log and the phase 4 changes | `2a24610` |
+
+All branches are local. The fourth branch in each checkout contains the three preceding phases. The existing local changes to the provider's flat policy, actions, retrieval assets and packaging remain outside the phase commits.
+
+### Regression checks on the paired phase branches
+
+All counts below are per invocation and overlap. Skipped tests remain unverified.
+
+- The provider's phase 3 formal, student, efficiency and progress selection passed 164 with 15 skips. On phase 4 the formal suite plus both native compiler tests passed 142 with 10 skips. The latter included the dedicated source admission and closed-statement scope controls. An earlier run rejected three expression-only fixture certificates. Updating the fixture to emit the admitted seed fields resolved those failures without relaxing the replay guard.
+- An initial receiver run loaded the earlier workflow with a later helper while edits were in progress. The three failing round tests passed in a fresh process. An overlapping Omega group passed 948 with 23 skips. One separate run of the bounded group observed `OBSERVATION_SUSPENDED` in a v1 managed task. Its saved state did not retain the underlying error. The complete bounded group passed 81 on rerun. Treat this as an unresolved intermittent observation failure.
+- Additional v3 checks established that success on the first retry avoids generating a second response. A malformed second response settled through its own retained receipt, consumed exactly two research slots and never reopened the first generation.
+- The final broad receiver run passed **2,476 tests and 152 subtests**, with 131 skipped and a Starlette deprecation warning. The configured test roots included the Omega tests in that run. The final round-only run passed all **seven** tests, including two added after broad collection. The counts overlap.
+- No production rollout, paid research generation or held-out model comparison was run. The receiver controls used scripted proposals, Lean and local service fixtures. The native MCTS checks used a local executable without starting a deployed search service. The PostgreSQL range path still needs a provisioned database trial.
