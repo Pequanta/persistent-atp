@@ -91,6 +91,9 @@ def _verified_lemma(service, proof, claim_id, *, certificate_id, replay_id, chec
         and any(e.dst_id == claim_id for e in service.view.edges_from(a.node_id, 'ALIGNS_CLAIM'))), None)
     if alignment is None:
         raise ValueError('reused lemma lacks exact source-bound claim alignment')
+    from commit_gate.review_binding import check_review
+    if "intake_operation_id" in declaration.fields or "assumptions" in claim.fields:
+        check_review(service.view, alignment, lambda ref: _artifact(service, ref))
     replay_ids = sorted({e.dst_id for e in service.view.edges_from(certificate_id, 'REPLAYED_BY')})
     if replay_id is None:
         replay_id = next((key for key in replay_ids if _node(service, key, 'LeanReplay').fields.get('status') == 'verified'), None)

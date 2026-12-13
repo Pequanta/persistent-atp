@@ -202,7 +202,9 @@ class ReceiverHost:
                         'environment_hash': self.deployment['environment_hash'],
                         'provider_environment_id': self.deployment['environment_id']}),
                     UpsertNode('Alignment', proof + '/al-1', {'status': 'aligned', 'lifecycle': 'reviewed',
-                        'verdict': 'aligned', 'actor': actor, 'report_artifact': review}),
+                        'verdict': 'aligned', 'actor': actor, 'report_artifact': review,
+                        'relation': 'exact', 'statement_hash': node.fields['literal_target_hash'],
+                        'source_hash': source}),
                     AddEdge('PINNED_ENVIRONMENT', proof + '/fd-1', proof + '/env-1', proof + '/intake-pin'),
                     AddEdge('ALIGNS_CLAIM', proof + '/al-1', claim, proof + '/intake-claim'),
                     AddEdge('ALIGNS_DECLARATION', proof + '/al-1', proof + '/fd-1', proof + '/intake-declaration'))

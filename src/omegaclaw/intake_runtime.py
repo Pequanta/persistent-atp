@@ -15,6 +15,7 @@ from alignment.llm_client import HTTPLLMClient
 from alignment.models import AlignmentCriteria, AlignmentReviewRequest, AlignmentReviewResult
 from alignment.reviewer import LLMAlignmentReviewer
 from alignment.worker import build_alignment_proposal
+from commit_gate.review_binding import review_identity, review_statements
 from commit_gate.canon import canonical_json, content_hash
 from commit_gate.ops import AddEdge, SetField, UpsertNode
 from commit_gate.proposal import Proposal
@@ -321,11 +322,9 @@ class IntakeWorkflow:
         started attempt without a saved result is never silently repeated.
         """
         from .bounded_ledger import BoundedLedger, BoundedBlocked
-        identity = content_hash({'spec': state['spec'], 'source_hash': state['source_hash'],
-            'statement_hash': request.statement_hash, 'formal_statement': request.formal_statement,
-            'informal_statement': request.informal_statement, 'imports': list(request.imports),
-            'declaration_id': state['declaration_id'], 'claim_id': state['claim_id'],
-            'environment_hash': state['environment_hash']})
+        identity = review_identity(state['spec'], state['source_hash'], request.statement_hash,
+            request.formal_statement, request.informal_statement, request.imports,
+            state['declaration_id'], state['claim_id'], state['environment_hash'])
         if 'review_identity' in state and state['review_identity'] != identity:
             raise ValueError('alignment recovery changed the original specification or source')
         attempts = state.setdefault('review_attempt_receipts', [])
@@ -587,8 +586,7 @@ class IntakeWorkflow:
             if on_progress:
                 on_progress({'proof_id': proof, 'phase': 'alignment-review', 'lifecycle': 'running'})
             request = AlignmentReviewRequest(proof, state['claim_id'], state['declaration_id'],
-                state['claim']['fields']['claim_text'] + '\n\nCOMPLETE COMMITTED SPECIFICATION:\n' + json.dumps(state['spec'], ensure_ascii=False),
-                source_bytes.decode() + '\nThe unresolved body is only a search placeholder. Review the proposition, not proof completion.',
+                *review_statements(state['spec'], source_bytes.decode()),
                 imports=self.config.imports, statement_hash=state['claim']['fields']['literal_target_hash'], source_hash=source)
             if 'review' not in state:
                 self._review(operation, state, request, cancelled=cancelled)

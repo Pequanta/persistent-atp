@@ -51,6 +51,7 @@ def build_alignment_proposal(
             "lifecycle": result.lifecycle.value,
             "statement_hash": request.statement_hash,
             "source_hash": request.source_hash,
+            "relation": result.criteria.relation,
         }
         ops.append(UpsertNode(label="Alignment", node_id=alignment_id, fields=fields))
         ops.append(

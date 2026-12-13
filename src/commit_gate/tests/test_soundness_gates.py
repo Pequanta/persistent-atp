@@ -599,14 +599,14 @@ class TestSoundnessGatesHappyPath(unittest.TestCase):
         self.view.add_node("p1/claim1", "Claim", {"status": "formally-closed"})
         self.assertEqual(self.findings(proposal), [])
 
-    def test_formal_state_promotion_stays_ungated(self):
+    def test_formal_state_promotion_requires_replay(self):
         self.view.add_node("p1/fs1", "FormalState", {"status": "formally-closed"})
         proposal = propose(
             SetField(
                 "FormalState", "p1/fs1", "status", "lean-verified", prior="formally-closed"
             )
         )
-        self.assertEqual(self.findings(proposal), [])
+        self.assertIn(Reason.PROMOTION_WITHOUT_REPLAY, {r.reason for r in self.findings(proposal)})
 
     def test_claim_downgrade_needs_no_gates(self):
         wire(self.view)
