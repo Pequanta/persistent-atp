@@ -100,3 +100,14 @@ Counts are per invocation. Several suites overlap. Skipped tests are unverified.
 | Native MORK with local FFI | 117 passed, 57 subtests passed |
 | Receiver feature, evidence subset | 161 passed, 3 skipped |
 | Receiver feature, two screening cases rerun against offline exports | 2 passed |
+
+## Phase 1–4 implementation follow-up
+
+The branches below build on the preceding phase in each checkout. The entries supersede the corresponding open items above only within the tested scope.
+
+### Phase 1 · `feat/atp-phase1-integrity` in both repositories
+
+- The frozen Lean verifier now inspects the compiled theorem value and type, preserving direct constant names, actual universe parameters, header and replay source digest. The gate validates this optional receipt against the source and certificate. The [report](../src/omegaclaw/evidence_report.py) presents compiler metadata separately from the supplied lemma and rejects conflicting use evidence. Historical receipts can still lack metadata. This does not claim the full transitive dependency closure of Mathlib.
+- The production receiver requires a complete managed review for verified claims. The compatibility path for incomplete legacy claims remains available to reference fixtures. Refinement dependency edges pin the supplied certificate, replay and source version.
+- The trusted coordinator can call [withdraw_dependency](../src/omegaclaw/service.py) with the expected revision. It constructs a [single fenced proposal](../src/commit_gate/dependencies.py) marking the prerequisite stale and all its verified users tainted. It does not revoke unrelated leases. Reuse and status rely on the resulting claim state. Cross-proof propagation and automatic detection of external changes are outside this operation.
+- The native compiler test passed with a polymorphic theorem and excluded an unused lemma. Receiver gate, report and refinement tests passed 467 with 15 skips. A final focused gate suite passed 13. The real workflow withdrawal control passed again after switching to a move-scoped lease. It checked one revision advance and rebuilt both statuses from the export.

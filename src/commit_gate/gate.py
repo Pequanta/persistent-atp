@@ -85,10 +85,11 @@ class CommitGate:
     brought current for validation by the journal overlay.
     """
 
-    def __init__(self, view: ReadView, store: JournalStore, *, artifacts=None):
+    def __init__(self, view: ReadView, store: JournalStore, *, artifacts=None, require_managed_reviews=False):
         self._view = view
         self._store = store
         self._artifacts = artifacts
+        self._require_managed_reviews = require_managed_reviews
         self._projection = view if isinstance(view, ProjectionView) else None
         # Reentrant: `commit` calls `validate`, which takes it again.
         self._lock = threading.RLock()
@@ -198,7 +199,8 @@ class CommitGate:
         try:
             committed = JournalOverlayView(snapshot, head_revision, ops)
             return (validate_proposal(proposal, committed)
-                    + check_artifact_references(proposal, committed, self._artifacts))
+                    + check_artifact_references(proposal, committed, self._artifacts,
+                                                require_managed_reviews=self._require_managed_reviews))
         except Exception as exc:
             return [Rejection(
                 Reason.READ_VIEW_OUT_OF_SYNC,

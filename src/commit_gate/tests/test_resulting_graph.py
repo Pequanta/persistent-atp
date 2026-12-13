@@ -100,3 +100,43 @@ def test_verified_dependencies_cannot_drift():
     assert not validate_proposal(propose(*[
         SetField("Claim", key, "status", "stale", prior="lean-verified")
         for key in ("p1/claim1", "p1/b", "p1/c")]), view)
+
+
+def test_withdrawal_closes_a_diamond_and_preserves_unrelated_claim():
+    from commit_gate.dependencies import withdrawal_ops
+    view = MemoryView()
+    for key in "abcde":
+        view.add_node("p1/" + key, "Claim", {"status": "lean-verified"})
+    for edge in ("ab", "ac", "bd", "cd"):
+        view.add_edge("DEPENDS_ON", "p1/" + edge[0], "p1/" + edge[1], "p1/" + edge)
+    changes = withdrawal_ops(view, "p1", "p1/d")
+    assert [(op.node_id, op.value) for op in changes] == [
+        ("p1/a", "tainted"), ("p1/b", "tainted"), ("p1/c", "tainted"), ("p1/d", "stale")]
+    assert not validate_proposal(propose(*changes), view)
+    with pytest.raises(ValueError):
+        withdrawal_ops(view, "other", "p1/d")
+
+
+def test_declaration_metadata_is_bound_to_replay_source():
+    from commit_gate.dependencies import declaration_metadata
+    from artifacts.hashing import hash_content
+    source = "theorem target : True := by exact bridge"
+    metadata = {"name": "target", "format": "lean-proof-constants-v1", "proof": ["bridge"],
+                "header": "theorem target : True", "levels": [], "type": ["True"],
+                "source_hash": hash_content(source.encode())}
+    audit = {"source": source, "declaration": metadata}
+    assert declaration_metadata(audit, "target") == metadata
+    assert declaration_metadata({}, "target") is None
+    for change in ({"levels": [False]}, {"type": None}, {"proof": ["a", "a"]},
+                   {"name": "other"}, {"source_hash": "wrong"}):
+        with pytest.raises(ValueError):
+            declaration_metadata({**audit, "declaration": {**metadata, **change}}, "target")
+
+
+def test_production_gate_disallows_legacy_promotion():
+    from commit_gate.artifact_refs import check_artifact_references
+    from commit_gate.tests.test_soundness_gates import promote
+    view = MemoryView()
+    wire(view)
+    rejected = check_artifact_references(propose(promote()), view, None, require_managed_reviews=True)
+    assert rejected and "complete review" in rejected[0].detail
