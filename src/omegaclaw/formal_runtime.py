@@ -174,6 +174,25 @@ class FormalWorkflow:
         return MathsAIHTTPFormalATP(self.config.url, artifacts=_Artifacts(self.service),
             timeout=self.config.timeout, token=self.config.token)
 
+    def _search_evidence(self, client, binding, canonical):
+        from mathproof.progress_evidence import nested_evidence
+        result = binding["snapshot"]["result"]
+        addresses = {item["sha256"] for item in result["artifacts"]}
+        addresses.update(result[key] for key in ("input_artifact_hash", "source_artifact_hash") if result.get(key))
+        local = _Artifacts(self.service)
+        data = {key: local.get(key) for key in addresses}
+
+        def read(key):
+            if key in data:
+                return data[key]
+            if local.exists(key):
+                return local.get(key)
+            return client.get_artifact(key)
+
+        # Both ordinary settlement and reconciliation fetch outside the gate lock.
+        data.update(nested_evidence(result, read))
+        return _Evidence(binding, canonical, data)
+
     def reuse_profile(self, *, deployment=None, verify_files=True):
         intake = getattr(self.service, 'intake', None)
         if intake is None or intake.config.lemma_reuse == 'disabled' or intake.config.imports == ('Init',):
@@ -278,10 +297,7 @@ class FormalWorkflow:
             # quiescence. The full receipt retrieval API remains unavailable.
             raise ReplayReconciliationRequired('provider reports replay activity without retrievable full receipts')
         binding = client.binding(state['run_id'])
-        result = snapshot['result']
-        addresses = {item['sha256'] for item in result['artifacts']}
-        addresses.update(result[key] for key in ('input_artifact_hash', 'source_artifact_hash') if result.get(key))
-        evidence = _Evidence(binding, canonical, {key: _Artifacts(service).get(key) for key in addresses})
+        evidence = self._search_evidence(client, binding, canonical)
         with service.lock:
             if deadline is not None and time.time() >= deadline:
                 raise FormalV2Error('search reconciliation observation deadline elapsed')
@@ -571,10 +587,7 @@ class FormalWorkflow:
                 state.update(binding=client.binding(run), cancel_requested=True)
                 self._save(operation, state)
             if snapshot.get('result') is not None:
-                result = snapshot['result']
-                addresses = {item['sha256'] for item in result['artifacts']}
-                addresses.update(value for key, value in result.items() if key in {'input_artifact_hash', 'source_artifact_hash'} and value)
-                evidence = _Evidence(client.binding(run), canonical, {key: _Artifacts(service).get(key) for key in addresses})
+                evidence = self._search_evidence(client, client.binding(run), canonical)
                 with service.lock:
                     self._accepted(admit_search(evidence, run, SimpleNamespace(**state['search_lease']), service.gate, service.artifacts))
                     service.catch_up(proof)

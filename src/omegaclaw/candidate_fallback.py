@@ -6,6 +6,7 @@ from commit_gate.canon import content_hash
 from persistent_atp_client.codecs import to_dict
 from .bounded_ledger import BoundedBlocked
 from .candidates import formalization_spec
+from .candidate_screen import screen
 
 
 def step_name(state, phase):
@@ -19,7 +20,10 @@ def transition(evidence):
     if evidence.get('task_stop') in {'TASK_CANCELLED', 'TASK_DEADLINE_REACHED'}:
         return 'stop', evidence['task_stop']
     if phase=='formalize':
-        if outcome.get('formalization_ready') is True:return 'verify','EXACT_ALIGNMENT_ACCEPTED'
+        if outcome.get('formalization_ready') is True:
+            if e := evidence.get('candidate_screen'):
+                return 'fallback', e['reason']
+            return 'verify','EXACT_ALIGNMENT_ACCEPTED'
         report=evidence.get('intake_report') or {}
         review=report.get('review') or {}
         if outcome.get('error_code')=='FORMALIZATION_NEEDS_CLARIFICATION':
@@ -71,6 +75,10 @@ def record_decision(workflow,task,phase,outcome, *, task_stop=None):
         if task_stop is not None:
             e['task_stop'] = task_stop
         if phase=='formalize':
+            if not task_stop:
+                decision = screen(service.view, state.get("initial_result") or {}, outcome, state["request"]["policy"])
+                if decision:
+                    e["candidate_screen"] = decision
             ref=outcome.get('report_artifact')
             if ref:
                 raw=service.artifacts.get(ref)

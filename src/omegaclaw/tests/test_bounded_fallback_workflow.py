@@ -355,3 +355,32 @@ def test_parent_audit_timeout_reports_inconclusive_use_and_settles_once(bounded_
     audit['reason'] = 'VERIFIED_LEMMA_NOT_USED'
     with pytest.raises(ValueError, match='timeout receipt'):
         validate_v2_report(service, audit)
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_screen_short_circuits_search_and_audits_the_decision(bounded_case, monkeypatch, same):
+    service, proof, llm, backend, request = bounded_case
+    policy = configure(bounded_case, monkeypatch, second=False)
+    if same:
+        proposal = "True"
+        policy["candidate"] = dict(policy["initial"])
+        request["arguments"]["policy"] = json.dumps(policy)
+    else:
+        proposal = ("∀ (T : Type _) (f : T → T → T), (∀ (x y : T), f (f x y) x = y) → "
+                    "∀ (a b : T), f (f a (f b a)) a = b")
+    llm.responses[2]["candidates"][0] = candidate(proposal)
+    llm.responses[3]["lean_type"] = proposal
+    result = run(bounded_case)
+    audit = json.loads(service.artifacts.get(result["bounded_audit_artifact"]))
+    assert result["formal_verified"] is False
+    assert result["phase_counts"]["candidate_searches_started"] == {"1": 0}
+    decision, = audit["candidate_chain"][0]["decisions"]
+    assert decision["decision"] == "fallback"
+    assert decision["outcome_class"] == ("CANDIDATE_REPEATS_PARENT" if same else "CANDIDATE_FINITE_COUNTEREXAMPLE")
+    from omegaclaw.deployed_refinement import exported_service
+    raw = service.artifacts.get(service._export(proof, "default")["export_artifact"])
+    _, offline = exported_service(raw)
+    assert validate_v2_report(offline, audit)["usage"]["search"] == 1
+    decision["evidence"]["candidate_screen"]["types"] = "changed"
+    with pytest.raises(ValueError, match="candidate screen"):
+        validate_v2_report(offline, audit)

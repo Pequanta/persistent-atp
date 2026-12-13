@@ -80,6 +80,16 @@ def classify_export(raw, final, *, operations=(), expected_spec=None, source=Non
     refinement = None
     dependency = None
     reuse = None
+    if target["run_id"] and len(target["declaration_ids"]) == 1:
+        declaration = service.view.node(target["declaration_ids"][0])
+        run = service.view.node(target["run_id"])
+        if run.fields.get("provider_binding_artifact"):
+            binding = json.loads(service.artifacts.get(run.fields["provider_binding_artifact"]))
+            request = binding.get("request") or {}
+            if (request.get("formal_declaration_id") == declaration.node_id
+                    and request.get("claim_id") == target["claim_id"]
+                    and request.get("input", {}).get("artifact_hash") == declaration.fields.get("lean_source_artifact")):
+                reuse = declaration.fields.get("lemma_reuse_artifact")
     demonstrated_reuse = None
     if verified:
         if len(target['declaration_ids']) != 1:

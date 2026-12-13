@@ -12,6 +12,7 @@ from commit_gate.ops import AddEdge, RemoveEdge, SetField, UpsertNode
 from commit_gate.proposal import Proposal
 from .formal_v2 import _json
 from .formal_run import formal_run_ops
+from .progress_evidence import nested_evidence
 from .maths_ai_http import MathsAIAPIError as FormalV2Error
 
 
@@ -118,12 +119,21 @@ def search_proposal(client, run_id, lease, view, artifacts):
         raise FormalV2Error("goal evidence needs a formalizer-bound generated source and complete goal input")
     binding_hash = _put(artifacts, canonical_json(client.binding(run_id)))
     result_hash = _put(artifacts, canonical_json(result))
+    direct = {}
     for artifact in result["artifacts"]:
-        _put(artifacts, client.get_artifact(artifact["sha256"]))
+        key = artifact["sha256"]
+        direct[key] = client.get_artifact(key)
+        if _put(artifacts, direct[key]) != key:
+            raise FormalV2Error("provider artifact content differs from the result")
+    extra = nested_evidence(result, lambda key: direct[key] if key in direct else client.get_artifact(key))
+    for raw in extra.values():
+        _put(artifacts, raw)
     pinned = {"actor": lease.actor, "environment_hash": request["environment_hash"],
               "request_digest": snapshot["request_digest"], "provider_binding_artifact": binding_hash,
               "provider_result_artifact": result_hash, "provider_attempt": snapshot["attempts"],
               "input_artifact_hash": result["input_artifact_hash"], "source_artifact_hash": result["source_artifact_hash"]}
+    if extra:
+        pinned["nested_evidence_artifacts"] = sorted(extra)
     if any(run.fields.get(key) != pinned[key] for key in ("actor", "environment_hash")):
         raise FormalV2Error("run must be prepared with its producing actor and pinned environment before dispatch")
     if any(run.fields.get(key) not in (None, value) for key, value in pinned.items()):
@@ -168,6 +178,22 @@ def search_proposal(client, run_id, lease, view, artifacts):
     for root in view.edges_from(run_id, "HAS_ROOT"):
         ops.append(RemoveEdge("HAS_ROOT", root.edge_id))
     ops.append(_edge(lease.proof_id, "HAS_ROOT", run_id, states[canonical["root_state_id"]]))
+    # Move the display checkpoint to actual unresolved occurrences. A closed
+    # proof has no open frontier. Recovery still needs native reconstruction.
+    for link in view.edges_from(run_id, "HAS_CHECKPOINT"):
+        checkpoint = link.dst_id
+        for previous in view.edges_from(checkpoint, "CHECKPOINT_FRONTIER"):
+            ops.append(RemoveEdge("CHECKPOINT_FRONTIER", previous.edge_id))
+        for state in canonical["states"]:
+            if state["status"] in {"open", "expanded", "reopened"}:
+                ops.append(_edge(lease.proof_id, "CHECKPOINT_FRONTIER", checkpoint, state["state_id"]))
+        checkpoint_ref = _put(artifacts, canonical_json({
+            "format": "persistent-atp-observed-frontier-v1", "run_id": run_id,
+            "attempt": snapshot["attempts"], "result": result_hash,
+            "environment_hash": result["environment_hash"], "budget": snapshot["budget"],
+            "root": canonical["root_state_id"], "nested_evidence": sorted(extra), "frontier_resume": False}))
+        prior = view.node(checkpoint).fields.get("checkpoint_artifact")
+        ops.append(SetField("FormalCheckpoint", checkpoint, "checkpoint_artifact", checkpoint_ref, prior=prior))
     if researchable:
         obstruction = _id(lease.proof_id, "obs", *scope)
         root = canonical['root_state_id']
