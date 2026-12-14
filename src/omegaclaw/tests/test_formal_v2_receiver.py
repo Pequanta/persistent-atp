@@ -156,11 +156,40 @@ def provider(tmp_path, monkeypatch):
         yield http.get('/formal-capabilities').json()['deployments']['fixture'], backend, calls, lost_start, crash_start
 
 
+def _seed_production_target(service, deployment, root):
+    """Use trusted intake so promotion can recheck the exact review after restart."""
+    from commit_gate.canon import canonical_json, content_hash
+    from omegaclaw.playground_atp import ReceiverHost, digest, load_input
+
+    spec = {'theorem': 'True', 'targets': ['True'], 'assumptions': [], 'definitions': {},
+            'quantifier_domains': {}, 'allowed_background': [],
+            'verification_policy': {'independent_lean_replay': True}}
+    source = b'theorem target : True := by trivial\n'
+    declaration = {'lean_name': 'target', 'lean_type': 'True', 'toolchain': 'fixture-lean'}
+    review = {**declaration, 'reviewer': 'fixture-reviewer', 'verdict': 'aligned', 'relation': 'exact',
+              'claim_text': spec['theorem'], 'source_hash': digest(source), 'spec_hash': content_hash(spec),
+              'environment_hash': deployment['environment_hash'],
+              'rationale': 'The declaration states True without additional binders or hypotheses.'}
+    (root / 'Target.lean').write_bytes(source)
+    path = root / 'reviewed-input.json'
+    path.write_bytes(canonical_json({'spec': spec, 'declaration': {**declaration, 'source': 'Target.lean'},
+                                     'review': review}))
+    host = object.__new__(ReceiverHost)
+    host.service, host.deployment, host.prepared = service, deployment, load_input(path)
+    created = service.submit({'schema_version': 1, 'request_id': 'create', 'workspace': 'reference',
+        'operation': 'proof-create', 'arguments': {'spec': canonical_json(spec).decode()}})
+    assert created['phase'] == 'finished', created
+    host.prepare_declaration(created['proof_id'])
+
+
 def configured(root, deployment, *, mode='scripted-test', profile='reference'):
     service = OperationService(root, formal_config=FormalProviderConfig('http://fixture', deployment_id='fixture',
         profile='bounded', mode=mode, poll_seconds=.05), profile=profile,
         artifact_db_url=os.environ.get('ARTIFACT_TEST_DB_URL') if profile != 'reference' else None)
-    if service.store.head('p1')[0] == 0:
+    if profile == 'production':
+        if not service.store.proof_ids():
+            _seed_production_target(service, deployment, root)
+    elif service.store.head('p1')[0] == 0:
         service.submit({'schema_version': 1, 'request_id': 'create', 'workspace': 'reference',
             'operation': 'proof-create', 'arguments': {'spec': '{"proof_id":"p1","title":"Fixture","literal_target":"True"}'}})
         source = service.artifacts.put(b'theorem target : True := by trivial\n')
@@ -1056,7 +1085,7 @@ def test_production_formal_result_survives_postgres_mork_receiver_restart(provid
             pytest.fail('formal persistence check requires native MORK and a dedicated artifact database')
         pytest.skip('native MORK and a dedicated PostgreSQL artifact database are required')
     # The native library owns one process-wide space. Each parameter needs a
-    # fresh process so another journal's p1 projection cannot masquerade as ours.
+    # fresh process so a previous projection cannot masquerade as ours.
     if os.environ.get('OMEGA_FORMAL_STORAGE_CASE') != operation:
         env = {**os.environ, 'OMEGA_FORMAL_STORAGE_CASE': operation}
         result = subprocess.run([sys.executable, '-m', 'pytest', '-q',
@@ -1069,6 +1098,7 @@ def test_production_formal_result_survives_postgres_mork_receiver_restart(provid
     deployment, backend, *_ = provider
     root = tmp_path / 'receiver'
     service, receiver = configured(root, deployment, mode='real', profile='production')
+    proof, = service.store.proof_ids()
     async def execute():
         client = AsyncClient(LocalReceiverAdapter(receiver))
         caps = await client.capabilities()
@@ -1076,13 +1106,13 @@ def test_production_formal_result_survives_postgres_mork_receiver_restart(provid
         assert 'formal-search' in caps.actions and 'formal-resume' not in caps.actions
         assert 'proof-cycle' in caps.actions and 'cancel' in caps.controls
         from persistent_atp_client import ProofCycle, SelectedProofCycle
-        action = (FormalSearch('p1', 'p1/c-1', Budget(5, 3000)) if operation == 'formal-search'
-            else ProofCycle('p1') if operation == 'proof-cycle' else SelectedProofCycle('p1', 'formal-run'))
+        action = (FormalSearch(proof, proof + '/c-1', Budget(5, 3000)) if operation == 'formal-search'
+            else ProofCycle(proof) if operation == 'proof-cycle' else SelectedProofCycle(proof, 'formal-run'))
         request = client.prepare(action, workspace_id='reference', request_id='persisted-formal')
         handle = await client.submit(request)
         result = await handle.wait(timeout=20, poll_interval=.05)
         assert result.lifecycle == 'succeeded', result.result
-        status = await client.status(workspace_id='reference', proof_id='p1')
+        status = await client.status(workspace_id='reference', proof_id=proof)
         assert status.formal_verified and status.revision == status.projection_watermark
         return request, handle.ref, status.revision
     try:
@@ -1096,9 +1126,11 @@ def test_production_formal_result_survives_postgres_mork_receiver_restart(provid
         handle = await client.submit(request)
         assert handle.ref == original
         assert (await handle.wait(timeout=5)).lifecycle == 'succeeded'
-        status = await client.status(workspace_id='reference', proof_id='p1')
+        status = await client.status(workspace_id='reference', proof_id=proof)
         assert status.formal_verified and status.revision == status.projection_watermark == revision
-        assert service.store.verify_chain('p1') == revision
+        assert service.store.verify_chain(proof) == revision
+        from commit_gate.review_binding import check_review
+        check_review(service.view, service.view.node(proof + '/al-1'), service.artifacts.get)
         assert backend.replays == 1
     try:
         asyncio.run(recover())

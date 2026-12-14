@@ -305,3 +305,24 @@ All three corrected cases passed their identity and budget checks and independen
 **Hold the Putnam regression.** The planned prerequisite was successful live refinement. The cancellation candidate lacked a proof, and both odd-sum candidates addressed the base case while the parent still required induction. Increasing the allowance or repeating until a stochastic pass would change the interpretation of this run. Preserve these traces as failure cases for search and candidate selection. Repeat both predeclared controls on a uniform build after the fixes.
 
 The private evidence index is `.runs/deployment-qualification/e2e-20261213t1621z/index.json`. It records each case, build identities and SHA-256 digests. The eight live tasks used the configured DeepSeek API. Monetary charges were not measured. All test containers stopped, port 8765 was released and the existing `:local` image tags were unchanged. The test images, volumes and evidence remain local for inspection. No remote CI, second-host reproduction, public push or deployment promotion was performed.
+
+## Integration into `experiment/omega-integration-dev`
+
+14 December 2026 · `2e6d5b2` through `60ad42b` · 11 commits
+
+The fast-forward brings together the evidence and graph checks, provider progress tracking,
+phases 1–4, deployment qualification and end-to-end recovery work described above.
+The manifest check reproduced the pinned provider digest. The temporary MORK codec used
+for the miniF2F run remains outside this branch.
+
+The [production restart tests](../src/omegaclaw/tests/test_formal_v2_receiver.py) initially
+failed at promotion because the reference fixture lacked a complete theorem specification
+and review. The production fixture now uses trusted declaration intake, follows the assigned
+proof ID and validates the stored review again after restart. The gate policy is unchanged.
+The tests use controlled search and a fresh Lean replay.
+
+The changed test files and storage tests passed 482 cases. Eight cases required both
+PostgreSQL and native MORK. All eight passed together after the fixture correction,
+including formal search, proof cycle and selected cycle recovery. The separate native
+MORK, projector and visualizer run passed 118 tests. A final overlapping run of the
+formal receiver, production cycle and trusted intake suites passed all 76 cases.
